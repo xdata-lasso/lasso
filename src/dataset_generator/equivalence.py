@@ -15,12 +15,169 @@ class will receive the same generated values, guaranteeing referential
 consistency without post-hoc patching.
 """
 
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import sqlglot.expressions as exp
 
 from dataset_generator.types import SymbolTable, UnionFind, col_key
 from models import Schema
+
+
+def find_unfiltered_fk_antijoin_null_cols(
+    schema: Schema,
+    ast: Any,
+    targets: List[Tuple[str, str]],
+) -> Tuple[Set[Tuple[str, str]], Set[str]]:
+    """
+    Identify nullable child FK columns `(outer_alias, fk_col)` that are correlated
+    against their referenced parent table inside a negated subquery (`NOT EXISTS` /
+    `NOT IN`) that has no additional filter predicates on the parent table.
+
+    By relational referential integrity ($R[A] \\setminus \\{\\text{NULL}\\} \\subseteq S[B]$),
+    any tuple $r \\in R$ with $r.A \\neq \\text{NULL}$ must have a matching parent tuple
+    $s \\in S$ with $s.B = r.A$. Consequently, an unfiltered anti-join
+    $\\neg \\exists s \\in S (r.A = s.B)$ can only be satisfied in a valid database state
+    when $r.A \\text{ IS NULL}$.
+    """
+    null_cols: Set[Tuple[str, str]] = set()
+    parent_tables: Set[str] = set()
+    if not ast or not targets:
+        return null_cols, parent_tables
+
+    target_map = {a.upper(): t.upper() for a, t in targets}
+
+    def _resolve_outer(t_str: str, c_str: str) -> str:
+        t_up = (t_str or "").upper()
+        if t_up and t_up in target_map:
+            return t_up
+        if t_up:
+            for a, t_name in targets:
+                if t_name.upper() == t_up:
+                    return a.upper()
+        if not t_up:
+            for a, t_name in targets:
+                st = schema.find_table(t_name)
+                if st and schema.find_column(st, c_str):
+                    return a.upper()
+        return ""
+
+    def _flatten_and(expr: exp.Expression) -> List[exp.Expression]:
+        curr = expr
+        while isinstance(curr, exp.Paren):
+            curr = curr.this
+        if isinstance(curr, exp.And):
+            return _flatten_and(curr.left) + _flatten_and(curr.right)
+        return [curr]
+
+    for ex_node in ast.find_all(exp.Exists):
+        curr = ex_node
+        not_cnt = 0
+        while curr.parent and not isinstance(curr.parent, (exp.Select, exp.Where, exp.Having)):
+            if isinstance(curr.parent, exp.Not):
+                not_cnt += 1
+            curr = curr.parent
+        if not_cnt % 2 != 1:
+            continue
+
+        sel = ex_node.this.this if isinstance(ex_node.this, exp.Subquery) else ex_node.this
+        if (
+            not isinstance(sel, exp.Select)
+            or sel.args.get("joins")
+            or sel.args.get("having")
+            or sel.args.get("group")
+        ):
+            continue
+
+        from_clause = sel.args.get("from_")
+        from_tables = (
+            [from_clause.this] + list(from_clause.expressions or [])
+            if from_clause and from_clause.this
+            else []
+        )
+        if len(from_tables) != 1 or not isinstance(from_tables[0], exp.Table):
+            continue
+
+        inner_t_node = from_tables[0]
+        inner_st = schema.find_table(inner_t_node.name)
+        if not inner_st:
+            continue
+        inner_alias_up = (inner_t_node.alias or inner_t_node.name).upper()
+        inner_name_up = inner_t_node.name.upper()
+
+        where_node = sel.args.get("where")
+        if not where_node or not where_node.this:
+            continue
+        conjuncts = _flatten_and(where_node.this)
+        if not conjuncts:
+            continue
+
+        matched_null_cols: List[Tuple[str, str]] = []
+        all_valid_fk_eq = True
+        for c_expr in conjuncts:
+            if (
+                not isinstance(c_expr, exp.EQ)
+                or not isinstance(c_expr.left, exp.Column)
+                or not isinstance(c_expr.right, exp.Column)
+            ):
+                all_valid_fk_eq = False
+                break
+            l_col, r_col = c_expr.left, c_expr.right
+            l_t = (l_col.table or "").upper()
+            r_t = (r_col.table or "").upper()
+            l_is_inner = (l_t in (inner_alias_up, inner_name_up)) or (
+                not l_t
+                and schema.find_column(inner_st, l_col.name) is not None
+                and r_t not in ("", inner_alias_up, inner_name_up)
+            )
+            r_is_inner = (r_t in (inner_alias_up, inner_name_up)) or (
+                not r_t
+                and schema.find_column(inner_st, r_col.name) is not None
+                and l_t not in ("", inner_alias_up, inner_name_up)
+            )
+            if l_is_inner and not r_is_inner:
+                inner_c, outer_c = l_col, r_col
+            elif r_is_inner and not l_is_inner:
+                inner_c, outer_c = r_col, l_col
+            else:
+                all_valid_fk_eq = False
+                break
+
+            outer_a = _resolve_outer(outer_c.table or "", outer_c.name)
+            if not outer_a or outer_a not in target_map:
+                all_valid_fk_eq = False
+                break
+            outer_st = schema.find_table(target_map[outer_a])
+            outer_col_obj = schema.find_column(outer_st, outer_c.name) if outer_st else None
+            if not outer_st or not outer_col_obj:
+                all_valid_fk_eq = False
+                break
+
+            pk_cols = [col for col in schema.tables[outer_st].columns if col.is_primary_key]
+            can_be_null = outer_col_obj.is_nullable or (
+                outer_col_obj.is_primary_key
+                and not getattr(outer_col_obj, "explicit_not_null", False)
+                and len(pk_cols) > 1
+            )
+            if not can_be_null:
+                all_valid_fk_eq = False
+                break
+
+            has_matching_fk = any(
+                fk.column_name.upper() == outer_c.name.upper()
+                and schema.find_table(fk.reference_table) == inner_st
+                and fk.reference_column.upper() == inner_c.name.upper()
+                for fk in schema.tables[outer_st].foreign_keys
+            )
+            if not has_matching_fk:
+                all_valid_fk_eq = False
+                break
+            matched_null_cols.append(col_key(outer_a, outer_c.name))
+
+        if all_valid_fk_eq and matched_null_cols:
+            null_cols.update(matched_null_cols)
+            parent_tables.add(inner_st.upper())
+
+    return null_cols, parent_tables
 
 
 def build_equivalence_classes(
@@ -61,8 +218,15 @@ def build_equivalence_classes(
     referenced = set()
     ast = parsed_query.get("ast")
     if ast:
+        cte_names = {
+            (cte.alias or "").upper()
+            for cte in ast.find_all(exp.CTE)
+            if cte.alias
+        }
         for t in ast.find_all(exp.Table):
             if t.name.upper() in ("DUAL",):
+                continue
+            if t.name.upper() in cte_names:
                 continue
 
             curr = t
@@ -93,15 +257,18 @@ def build_equivalence_classes(
     # ── Step 2: Transitively chase FK parent tables ──
     # If table A has FK → table B, and B is not yet in targets, add B.
     # Repeat until no new tables are discovered.
+    antijoin_null_cols, _ = find_unfiltered_fk_antijoin_null_cols(schema, ast, targets)
     added = True
     while added:
         added = False
         new_targets = []
-        for _, table_name in targets:
+        for alias, table_name in targets:
             resolved = schema.find_table(table_name)
             if not resolved:
                 continue
             for fk in schema.tables[resolved].foreign_keys:
+                if col_key(alias, fk.column_name) in antijoin_null_cols:
+                    continue
                 parent = fk.reference_table.upper()
                 if parent not in referenced and not (omit_aliases and parent in omit_aliases):
                     new_targets.append((parent, parent))
@@ -126,9 +293,9 @@ def build_equivalence_classes(
         return t
 
     # Collect columns explicitly constrained to IS NULL in WHERE/HAVING so anti-join
-    # LEFT JOINs (`LEFT JOIN R ON L.k = R.k WHERE R.k IS NULL`) do not unify `R.k`
-    # with inner-joined or non-nullable `L.k` columns (or parent PKs).
-    null_constrained_keys = set()
+    # LEFT JOINs (`LEFT JOIN R ON L.k = R.k WHERE R.k IS NULL`) and unfiltered FK
+    # NOT EXISTS anti-joins do not unify `R.k` with inner-joined or parent PK columns.
+    null_constrained_keys = set(antijoin_null_cols)
     for wl in parsed_query.get("where_literals", []):
         if wl.get("value") == "NULL" and wl.get("operator", "EQ").upper() in ("IS", "EQ", "IS NULL"):
             wt = _resolve_alias(wl.get("table", ""), wl.get("column", ""))
@@ -161,6 +328,8 @@ def build_equivalence_classes(
         rt = _resolve_alias(pair["right"]["table"], pair["right"]["column"])
         lk = col_key(lt, pair["left"]["column"])
         rk = col_key(rt, pair["right"]["column"])
+        if lk in antijoin_null_cols or rk in antijoin_null_cols:
+            continue
         if (lk, rk) not in outer_on_pair_keys:
             non_null_keys.add(lk)
             non_null_keys.add(rk)
@@ -242,6 +411,8 @@ def build_equivalence_classes(
         rt = _resolve_alias(pair["right"]["table"], pair["right"]["column"])
         left = col_key(lt, pair["left"]["column"])
         right = col_key(rt, pair["right"]["column"])
+        if left in antijoin_null_cols or right in antijoin_null_cols:
+            continue
         if (left, right) in outer_on_pair_keys and null_constrained_keys and non_null_keys:
             null_roots = {equiv.find(nk) for nk in null_constrained_keys}
             non_null_roots = {equiv.find(nnk) for nnk in non_null_keys}
@@ -361,20 +532,226 @@ def build_equivalence_classes(
 
     # ── Step 7: Unify alias ↔ base-table columns ──
     # If alias "E" refers to table "EMPLOYEES", then (E, NAME) ≡ (EMPLOYEES, NAME).
-    # When multiple aliases of the same table are equated on the table's PRIMARY KEY
-    # (functional dependency PK -> all columns), unify non-conflicting columns across
-    # those PK-equated aliases so constraints on a second alias are not lost when
-    # duplicate PK rows are deduplicated during materialization.
+    # When a non-aggregate scalar equality subquery (EQ_SUBQUERY) on table T is correlated
+    # via an equality predicate with another alias of T (e.g. `WHERE T_sub.c = T_outer.c`),
+    # the scalar subquery looks up the same entity in T (functional dependency c -> PK),
+    # so unify their PK and projected columns before PK-equated alias unification.
+    eq_subq_aliases = {
+        (join.get("alias") or join.get("table") or "").upper()
+        for join in parsed_query.get("joins", [])
+        if (join.get("type") or "").upper() == "EQ_SUBQUERY" and not join.get("agg_func")
+    }
     for t_name, cnt in table_counts.items():
         if cnt <= 1:
             continue
         resolved = schema.find_table(t_name)
         if not resolved:
             continue
+        all_aliases = [a for a, tn in targets if tn == t_name]
+        if eq_subq_aliases.intersection(all_aliases):
+            for idx_a, a1 in enumerate(all_aliases):
+                for a2 in all_aliases[idx_a + 1 :]:
+                    if a1 not in eq_subq_aliases and a2 not in eq_subq_aliases:
+                        continue
+                    shares_equated_col = any(
+                        equiv.find(col_key(a1, c.name)) == equiv.find(col_key(a2, c.name))
+                        for c in schema.tables[resolved].columns
+                    )
+                    if not shares_equated_col:
+                        continue
+                    has_conflict = any(
+                        (col_key(a1, c.name), col_key(a2, c.name)) in strict_ineq_pairs
+                        or (
+                            col_key(a1, c.name) in literal_constrained_cols
+                            and col_key(a2, c.name) in literal_constrained_cols
+                        )
+                        for c in schema.tables[resolved].columns
+                    )
+                    if not has_conflict:
+                        for c in schema.tables[resolved].columns:
+                            equiv.union(col_key(a1, c.name), col_key(a2, c.name))
+
+        if ast:
+            alias_to_sel: Dict[str, exp.Select] = {}
+            for t_node in ast.find_all(exp.Table):
+                if t_node.name and t_node.name.upper() == t_name:
+                    eff_a = (t_node.alias or t_node.name).upper()
+                    enc_s = t_node.find_ancestor(exp.Select)
+                    if eff_a in all_aliases and enc_s is not None:
+                        alias_to_sel[eff_a] = enc_s
+            grouped_alias_cols: Dict[str, Set[str]] = {}
+            ungrouped_count_aliases: Set[str] = set()
+            for a in all_aliases:
+                sel_a = alias_to_sel.get(a)
+                if not sel_a:
+                    continue
+                grp_a = sel_a.args.get("group")
+                if grp_a:
+                    g_cols = {
+                        c.name.upper()
+                        for c in grp_a.find_all(exp.Column)
+                        if c.name and schema.find_column(resolved, c.name)
+                        and (not c.table or c.table.upper() in (a, t_name))
+                    }
+                    if g_cols:
+                        grouped_alias_cols[a] = g_cols
+                elif (
+                    not sel_a.find(exp.Window)
+                    and any(
+                        isinstance(ag, exp.Count) and ag.find_ancestor(exp.Select) is sel_a
+                        for ag in sel_a.find_all(exp.Count)
+                    )
+                ):
+                    ungrouped_count_aliases.add(a)
+            if grouped_alias_cols and ungrouped_count_aliases:
+                for a_grp, g_cols in grouped_alias_cols.items():
+                    for a_cnt in ungrouped_count_aliases:
+                        for gc in g_cols:
+                            k1 = col_key(a_grp, gc)
+                            k2 = col_key(a_cnt, gc)
+                            if (k1, k2) in strict_ineq_pairs:
+                                continue
+                            if k1 in literal_constrained_cols and k2 in literal_constrained_cols:
+                                continue
+                            equiv.union(k1, k2)
+
         pk_cols = [c for c in schema.tables[resolved].columns if c.is_primary_key]
         if not pk_cols:
+            if ast and not any(c.is_unique for c in schema.tables[resolved].columns):
+                cte_map_by_name: Dict[str, exp.CTE] = {
+                    (cte.alias or "").upper(): cte
+                    for cte in ast.find_all(exp.CTE)
+                    if cte.alias
+                }
+
+                def _get_direct_child_containers(sel_node: exp.Select) -> List[exp.Expression]:
+                    containers: List[exp.Expression] = []
+                    for t_node in sel_node.find_all(exp.Table):
+                        if (
+                            t_node.find_ancestor(exp.Select) is sel_node
+                            and t_node.find_ancestor((exp.Where, exp.Having)) is None
+                            and (t_node.name or "").upper() in cte_map_by_name
+                        ):
+                            containers.append(cte_map_by_name[(t_node.name or "").upper()])
+                    for sq_node in sel_node.find_all(exp.Subquery):
+                        if (
+                            isinstance(sq_node.parent, (exp.From, exp.Join))
+                            and sq_node.find_ancestor(exp.Select) is sel_node
+                        ):
+                            containers.append(sq_node)
+                    return containers
+
+                def _is_direct_post_agg_lookup(sel_parent: Optional[exp.Select], a_parent: str, sel_child: Optional[exp.Select]) -> bool:
+                    if not sel_parent or not sel_child or sel_parent is sel_child:
+                        return False
+                    if not sel_child.args.get("group") and any(
+                        ag.find_ancestor(exp.Select) is sel_parent
+                        for ag in sel_parent.find_all(exp.AggFunc)
+                    ):
+                        return False
+                    p_where = sel_parent.args.get("where")
+                    if p_where is not None:
+                        cte_ref_aliases: Set[str] = set()
+                        for t_n in sel_parent.find_all(exp.Table):
+                            if t_n.find_ancestor(exp.Select) is sel_parent and (t_n.name or "").upper() in cte_map_by_name:
+                                cte_ref_aliases.add((t_n.alias or t_n.name or "").upper())
+                                cte_ref_aliases.add((t_n.name or "").upper())
+                        for sq_n in sel_parent.find_all(exp.Subquery):
+                            if isinstance(sq_n.parent, (exp.From, exp.Join)) and sq_n.find_ancestor(exp.Select) is sel_parent and sq_n.alias:
+                                cte_ref_aliases.add(sq_n.alias.upper())
+                        for w_col in p_where.find_all(exp.Column):
+                            wt = (w_col.table or "").upper()
+                            if not wt or wt == a_parent.upper() or wt == t_name.upper() or wt in cte_ref_aliases:
+                                return False
+                    if any(col_key(a_parent, c.name) in literal_constrained_cols for c in schema.tables[resolved].columns):
+                        return False
+                    child_containers = _get_direct_child_containers(sel_parent)
+                    return any(
+                        sel_child is cont or sel_child in list(cont.find_all(exp.Select))
+                        for cont in child_containers
+                    )
+
+                def _is_unfiltered_cte_join_pair(sel1: Optional[exp.Select], a1: str, sel2: Optional[exp.Select], a2: str) -> bool:
+                    if not sel1 or not sel2 or sel1 is sel2:
+                        return False
+                    a1_has_lit = any(col_key(a1, c.name) in literal_constrained_cols for c in schema.tables[resolved].columns)
+                    a2_has_lit = any(col_key(a2, c.name) in literal_constrained_cols for c in schema.tables[resolved].columns)
+                    if a1_has_lit and a2_has_lit:
+                        return False
+                    for sel_join in ast.find_all(exp.Select):
+                        if (
+                            sel_join.args.get("where") is not None
+                            or sel_join.args.get("group") is not None
+                            or sel_join.args.get("having") is not None
+                            or any(ag.find_ancestor(exp.Select) is sel_join for ag in sel_join.find_all(exp.AggFunc))
+                        ):
+                            continue
+                        containers = _get_direct_child_containers(sel_join)
+                        has_1 = any(
+                            sel1 is (c.this if isinstance(c.this, exp.Select) else None)
+                            and not c.this.args.get("with_")
+                            for c in containers
+                        )
+                        has_2 = any(
+                            sel2 is (c.this if isinstance(c.this, exp.Select) else None)
+                            and not c.this.args.get("with_")
+                            for c in containers
+                        )
+                        if has_1 and has_2:
+                            return True
+                    return False
+
+                changed_keyless = True
+                while changed_keyless:
+                    changed_keyless = False
+                    for idx_a, a1 in enumerate(all_aliases):
+                        for a2 in all_aliases[idx_a + 1 :]:
+                            sel1 = alias_to_sel.get(a1)
+                            sel2 = alias_to_sel.get(a2)
+                            if sel1 is sel2:
+                                continue
+                            if not (
+                                _is_direct_post_agg_lookup(sel1, a1, sel2)
+                                or _is_direct_post_agg_lookup(sel2, a2, sel1)
+                                or _is_unfiltered_cte_join_pair(sel1, a1, sel2, a2)
+                            ):
+                                continue
+                            if not any(
+                                equiv.find(col_key(a1, c.name)) == equiv.find(col_key(a2, c.name))
+                                for c in schema.tables[resolved].columns
+                            ):
+                                continue
+                            if any(
+                                (col_key(a1, c.name), col_key(a2, c.name)) in strict_ineq_pairs
+                                for c in schema.tables[resolved].columns
+                            ):
+                                continue
+                            for c in schema.tables[resolved].columns:
+                                k1 = col_key(a1, c.name)
+                                k2 = col_key(a2, c.name)
+                                r1 = equiv.find(k1)
+                                r2 = equiv.find(k2)
+                                if r1 == r2:
+                                    continue
+                                if (k1, k2) in strict_ineq_pairs:
+                                    continue
+                                if k1 in literal_constrained_cols and k2 in literal_constrained_cols:
+                                    continue
+                                r1_has_lit = any(equiv.find(lk) == r1 for lk in literal_constrained_cols if lk[0])
+                                r2_has_lit = any(equiv.find(lk) == r2 for lk in literal_constrained_cols if lk[0])
+                                if r1_has_lit and r2_has_lit:
+                                    continue
+                                has_root_ineq = any(
+                                    (equiv.find(x1) == r1 and equiv.find(x2) == r2)
+                                    or (equiv.find(x1) == r2 and equiv.find(x2) == r1)
+                                    for x1, x2 in strict_ineq_pairs
+                                )
+                                if has_root_ineq:
+                                    continue
+                                equiv.union(k1, k2)
+                                changed_keyless = True
             continue
-        all_aliases = [a for a, tn in targets if tn == t_name]
+
         for idx_a, a1 in enumerate(all_aliases):
             for a2 in all_aliases[idx_a + 1 :]:
                 if all(

@@ -1160,14 +1160,14 @@
             null,
             e("span", { className: "overview-item-name" }, "Reproducible Counterexamples (.sql): "),
             extLink("experiments/results/reproducible_cex/", CEX_FOLDER_URL),
-            " — self-contained SQLite/PostgreSQL database scripts (DDL, INSERT statements, and divergent query outputs) demonstrating query non-equivalence across all tools and benchmarks."
+            ": self-contained SQLite/PostgreSQL database scripts (DDL, INSERT statements, and divergent query outputs) demonstrating query non-equivalence across all tools and benchmarks."
           ),
           e(
             "li",
             null,
             e("span", { className: "overview-item-name" }, "Precomputed Benchmark CSVs: "),
             extLink("experiments/results/", RESULTS_FOLDER_URL),
-            " — per-benchmark evaluation results, dataset generation logs, and cross-checking study outputs."
+            ": per-benchmark evaluation results, dataset generation logs, and cross-checking study outputs."
           )
         )
       )
@@ -2605,7 +2605,7 @@
                   {
                     className: `status-chip ${r.dataset_source === "gold" ? "chip-blue" : "chip-purple"}`,
                   },
-                  r.dataset_source === "gold" ? "Gold Query (1-Way)" : "Pred Query (2-Way CC)"
+                  `Dataset Source: ${r.dataset_source || "gold"}`
                 )
               )
             ),
@@ -2866,7 +2866,7 @@
                 e(
                   Descriptions.Item,
                   { label: "Dataset Source" },
-                  activeQuery?.dataset_source === "gold" ? "Gold Query (1-Way LASSO)" : "Prediction Query (2-Way LASSO-CC)"
+                  `Dataset Source: ${activeQuery?.dataset_source || "gold"}`
                 ),
                 e(
                   Descriptions.Item,

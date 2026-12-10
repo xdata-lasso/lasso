@@ -7,6 +7,11 @@ Serves:
   - `/results` (or `/analysis`)           -> Evaluation Results & Analysis (`web/pages/results.html`)
   - `/static/*`                           -> Static CSS, JS, fonts, and vendor libraries (`web/static/*`)
   - `POST /api/try_lasso`                 -> Interactive Test Data Generation & Equivalence Refutation API
+  - `GET  /api/er/tools`                  -> Metadata for LASSO & Equivalence Refutation baseline tools
+  - `POST /api/er/refute`                 -> LASSO Equivalence Refutation API
+  - `POST /api/er/baselines`              -> Sequential execution timing API for baseline tools (JSON)
+  - `POST /api/er/baselines/stream`       -> Live SSE streaming execution timing API for baseline tools (one at a time)
+  - `POST /api/er/baselines/<tool>`       -> Single baseline tool execution timing API (JSON)
   - `GET  /api/summary`                   -> Evaluation tables, strategy breakdown, token stats, and benchmark totals
   - `GET  /api/lasso_exclusive`           -> Queries where ONLY LASSO proved NEQ and other tools failed
   - `GET  /api/query_detail`              -> Structured counterexample tables, results, queries, and full `.sql` file
@@ -22,6 +27,8 @@ import json
 import mimetypes
 import os
 import re
+import select
+import socket
 import socketserver
 import sqlite3
 import sys
@@ -44,6 +51,8 @@ _venv_site_pkgs = sorted(
     + glob.glob(os.path.join(REPO_DIR, ".venv", "lib", "python3*", "site-packages"))
 )
 for extra_path in [
+    REPO_DIR,
+    WEB_DIR,
     os.path.join(REPO_DIR, "src"),
     os.path.join(REPO_DIR, "sql-execution-tester"),
     *_venv_site_pkgs,
@@ -57,13 +66,39 @@ except ImportError:
     sqlglot = None
 
 try:
-    from main import generate_test_data
+    from main import generate_test_data, load_attacks
     from execution_tester import execution_test
     from query_normalizer import normalize_sql
+    load_attacks()
 except Exception:
     generate_test_data = None
+    load_attacks = None
     execution_test = None
     normalize_sql = None
+
+try:
+    from lasso_opt_service import get_available_models, get_presets_payload, stream_lasso_opt_workflow
+except Exception as _lasso_opt_import_err:
+    get_available_models = None
+    get_presets_payload = None
+    stream_lasso_opt_workflow = None
+    sys.stderr.write(f"[WARN] lasso_opt_service unavailable: {_lasso_opt_import_err}\n")
+
+try:
+    from er_baseline_service import (
+        BASELINE_TOOL_BY_ID,
+        DEFAULT_BASELINE_TIMEOUT_SEC,
+        get_er_tools_metadata,
+        run_all_baselines,
+        run_single_baseline_tool,
+    )
+except Exception as _er_baseline_import_err:
+    BASELINE_TOOL_BY_ID = {}
+    DEFAULT_BASELINE_TIMEOUT_SEC = 30.0
+    get_er_tools_metadata = None
+    run_all_baselines = None
+    run_single_baseline_tool = None
+    sys.stderr.write(f"[WARN] er_baseline_service unavailable: {_er_baseline_import_err}\n")
 
 BENCHMARKS = [
     "bird", "cubes", "leetcode", "literature", "calcite",
@@ -118,6 +153,10 @@ SQLITE_INSPECT_TIMEOUT_SEC = float(os.environ.get("SQLITE_INSPECT_TIMEOUT_SEC", 
 
 _TRY_LASSO_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_TRY_LASSO)
 _TRY_LASSO_EXEC_LOCK = threading.Lock()
+_LASSO_OPT_SEMAPHORE = threading.BoundedSemaphore(2)
+MAX_CONCURRENT_ER_BASELINES = int(os.environ.get("MAX_CONCURRENT_ER_BASELINES", "1"))
+ER_BASELINES_WAIT_TIMEOUT_SEC = float(os.environ.get("ER_BASELINES_WAIT_TIMEOUT_SEC", "8.0"))
+_ER_BASELINES_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_ER_BASELINES)
 
 
 class SlidingWindowRateLimiter:
@@ -283,6 +322,74 @@ def execute_sqlite_inspect(schema_ddl: str, insert_sql: str, gold_sql: str = "",
         conn.close()
 
     return dataset_tables, gold_res_table, pred_res_table
+
+
+def _canonical_static_schema(schema_ddl: str) -> str:
+    return re.sub(r"\s+", " ", str(schema_ddl or "")).strip().lower()
+
+
+def _load_builtin_static_samples():
+    path = os.path.join(WEB_DIR, "static", "data", "static_samples.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            items = json.load(fh)
+        return {
+            _canonical_static_schema(item["schema"]): item["insert_sql"]
+            for item in items
+            if item.get("schema") and item.get("insert_sql")
+        }
+    except Exception:
+        return {}
+
+
+BUILTIN_STATIC_INSERTS_BY_SCHEMA = _load_builtin_static_samples()
+
+
+def build_static_dataset_payload(schema_ddl: str, insert_sql: str, gold_sql: str, pred_sql: str, mode: str):
+    """Execute the demo's fixed sample database and compare both queries on it.
+
+    This intentionally small database is used to show that a bug can survive a
+    conventional hand-written sample dataset even though LASSO's synthesized
+    attack datasets expose it.
+    """
+    tables, gold_res, pred_res = execute_sqlite_inspect(
+        schema_ddl=schema_ddl,
+        insert_sql=insert_sql,
+        gold_sql=gold_sql,
+        pred_sql=pred_sql if mode == "er" else "",
+    )
+    total_rows = sum(t["total_rows"] for t in tables)
+    status = None
+    reason = None
+    error_message = None
+    if mode == "er" and execution_test is not None:
+        try:
+            with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
+                cmp_res = execution_test(
+                    schema=schema_ddl,
+                    dataset=insert_sql,
+                    gold_sql=gold_sql,
+                    prediction_sql=pred_sql,
+                    dialect="sqlite",
+                )
+            status = cmp_res.get("status", "EQ_EXEC")
+            reason = cmp_res.get("reason")
+            error_message = cmp_res.get("error_message")
+        except Exception as ex:
+            status = "ERROR"
+            reason = str(ex)
+            error_message = str(ex)
+
+    return {
+        "insert_sql": insert_sql,
+        "tables": tables,
+        "total_rows": total_rows,
+        "gold_result": gold_res,
+        "pred_result": pred_res if mode == "er" else None,
+        "status": status,
+        "reason": reason,
+        "error_message": error_message,
+    }
 
 
 def parse_cex_sql_file(cex_sql: str, fallback_gold_sql: str = "", fallback_pred_sql: str = ""):
@@ -726,7 +833,7 @@ class LassoWebHandler(http.server.BaseHTTPRequestHandler):
         return self.client_address[0] if self.client_address else "unknown"
 
     def send_json(self, payload, status=200, extra_headers=None):
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -823,6 +930,12 @@ class LassoWebHandler(http.server.BaseHTTPRequestHandler):
         schema_ddl = str(body.get("schema") or "").strip()
         gold_sql = str(body.get("gold_sql") or "").strip()
         pred_sql = str(body.get("prediction_sql") or "").strip()
+        static_insert_sql = str(body.get("static_insert_sql") or "").strip()
+        # Look up static database for ALL modes (er and tdg) by canonical schema
+        if not static_insert_sql:
+            static_insert_sql = BUILTIN_STATIC_INSERTS_BY_SCHEMA.get(
+                _canonical_static_schema(schema_ddl), ""
+            )
 
         if not schema_ddl or not gold_sql:
             self.send_json({"error": "Both Database Schema (DDL) and SQL Query are required."}, status=400)
@@ -834,6 +947,7 @@ class LassoWebHandler(http.server.BaseHTTPRequestHandler):
             len(schema_ddl) > MAX_SQL_INPUT_CHARS
             or len(gold_sql) > MAX_SQL_INPUT_CHARS
             or len(pred_sql) > MAX_SQL_INPUT_CHARS
+            or len(static_insert_sql) > MAX_SQL_INPUT_CHARS
         ):
             self.send_json(
                 {"error": f"Schema or SQL query exceeds maximum length ({MAX_SQL_INPUT_CHARS} characters)."},
@@ -868,28 +982,43 @@ class LassoWebHandler(http.server.BaseHTTPRequestHandler):
                 )
                 return
 
+            # 1-Way LASSO: time query normalization + dataset synthesis + INSERT emission
+            # on the single (reference / gold) query only.
+            t_gold_gen = time.perf_counter()
             norm_gold = gold_sql
-            norm_pred = pred_sql
             if normalize_sql is not None:
                 try:
                     norm_gold = normalize_sql(gold_sql, schema_ddl, dialect="sqlite", mock_time=True, augment_order=True)
                 except Exception:
                     norm_gold = gold_sql
-                if pred_sql:
-                    try:
-                        norm_pred = normalize_sql(pred_sql, schema_ddl, dialect="sqlite", mock_time=True, augment_order=True)
-                    except Exception:
-                        norm_pred = pred_sql
-
             with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
                 gold_datasets = generate_test_data(schema_ddl, norm_gold)
+            gold_datagen_sec = time.perf_counter() - t_gold_gen
+
+            # Pre-compute normalized candidate SQL for 1-way execution_test inspection;
+            # its normalization cost is measured inside pred_datagen_sec below for LASSO-CC.
+            norm_pred = pred_sql
+            pred_norm_sec = 0.0
+            if mode == "er" and pred_sql and normalize_sql is not None:
+                t_pred_norm = time.perf_counter()
+                try:
+                    norm_pred = normalize_sql(pred_sql, schema_ddl, dialect="sqlite", mock_time=True, augment_order=True)
+                except Exception:
+                    norm_pred = pred_sql
+                pred_norm_sec = time.perf_counter() - t_pred_norm
 
             all_datasets_out = []
             killing_dataset = None
             overall_verdict = "EQ_EXEC" if mode == "er" else "GENERATED"
+            gold_verdict = "EQ_EXEC" if mode == "er" else "GENERATED"
+
+            def _is_better_neq(new_status: str, cur_status: str) -> bool:
+                if not cur_status.startswith("NEQ"):
+                    return True
+                return new_status == "NEQ" and cur_status != "NEQ"
 
             def process_ds_list(ds_list, source_label):
-                nonlocal killing_dataset, overall_verdict
+                nonlocal killing_dataset, overall_verdict, gold_verdict
                 for idx, ds in enumerate(ds_list, 1):
                     insert_sql = "\n".join(ds.insert_statements or [])
                     tables, gold_res, pred_res = execute_sqlite_inspect(
@@ -902,6 +1031,7 @@ class LassoWebHandler(http.server.BaseHTTPRequestHandler):
 
                     comp_status = None
                     comp_reason = None
+                    comp_error = None
                     kills = False
                     if mode == "er" and execution_test is not None:
                         try:
@@ -915,13 +1045,20 @@ class LassoWebHandler(http.server.BaseHTTPRequestHandler):
                                 )
                             comp_status = cmp_res.get("status", "EQ_EXEC")
                             comp_reason = cmp_res.get("reason")
+                            comp_error = cmp_res.get("error_message")
                             if comp_status.startswith("NEQ"):
                                 kills = True
-                                if killing_dataset is None:
+                                if _is_better_neq(comp_status, overall_verdict):
                                     overall_verdict = comp_status
+                                if source_label == "gold" and _is_better_neq(comp_status, gold_verdict):
+                                    gold_verdict = comp_status
                         except Exception as ex:
                             comp_status = "ERROR"
                             comp_reason = str(ex)
+                            comp_error = str(ex)
+
+                    if comp_status in ("ERROR_DATASET_LOADING", "ERROR_SCHEMA_LOADING"):
+                        continue
 
                     ds_item = {
                         "dataset_idx": len(all_datasets_out) + 1,
@@ -937,31 +1074,74 @@ class LassoWebHandler(http.server.BaseHTTPRequestHandler):
                         "pred_result": pred_res if mode == "er" else None,
                         "status": comp_status,
                         "reason": comp_reason,
+                        "error_message": comp_error,
                         "kills_mutant": kills,
                     }
                     all_datasets_out.append(ds_item)
-                    if kills and killing_dataset is None:
+                    if kills and (
+                        killing_dataset is None
+                        or (comp_status == "NEQ" and killing_dataset.get("status") != "NEQ")
+                    ):
                         killing_dataset = ds_item
 
             process_ds_list(gold_datasets, "gold")
+            pred_datagen_sec = 0.0
 
-            # In Equivalence Refutation mode, if mutant survived 1-way datasets, run 2-way (LASSO-CC)
-            if mode == "er" and killing_dataset is None and norm_pred:
+            # 2-Way LASSO-CC: synthesize datasets from the candidate query as well.
+            # LASSO-CC time is the sum of reference-query generation time and
+            # candidate-query generation time (both excluding execution_test).
+            if mode == "er" and norm_pred:
+                pred_datasets = []
+                t_pred_gen = time.perf_counter()
                 try:
                     with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull):
                         pred_datasets = generate_test_data(schema_ddl, norm_pred)
-                    process_ds_list(pred_datasets, "pred")
                 except Exception:
-                    pass
+                    pred_datasets = []
+                finally:
+                    pred_datagen_sec = pred_norm_sec + (time.perf_counter() - t_pred_gen)
+                if pred_datasets:
+                    process_ds_list(pred_datasets, "pred")
 
-            elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+            static_dataset = None
+            if static_insert_sql:
+                static_dataset = build_static_dataset_payload(
+                    schema_ddl=schema_ddl,
+                    insert_sql=static_insert_sql,
+                    gold_sql=norm_gold,
+                    pred_sql=norm_pred,
+                    mode=mode,
+                )
+
+            # Exclude execution_test & SQLite table-inspection overhead from tool timing:
+            # - lasso (1-way): single-query generation time on reference / gold query
+            # - lasso_cc (2-way): reference-query generation time + candidate-query generation time
+            lasso_datagen_sec = gold_datagen_sec
+            lasso_cc_datagen_sec = gold_datagen_sec + pred_datagen_sec
+            lasso_datagen_ms = round(lasso_datagen_sec * 1000.0, 2)
+            lasso_cc_datagen_ms = round(lasso_cc_datagen_sec * 1000.0, 2)
+            primary_sec = lasso_cc_datagen_sec if mode == "er" else lasso_datagen_sec
+            elapsed_ms = lasso_cc_datagen_ms if mode == "er" else lasso_datagen_ms
             self.send_json({
                 "mode": mode,
                 "verdict": overall_verdict,
+                "is_neq": overall_verdict.startswith("NEQ"),
+                "lasso_verdict": gold_verdict,
+                "lasso_is_neq": gold_verdict.startswith("NEQ"),
+                "lasso_datagen_ms": lasso_datagen_ms,
+                "lasso_time_sec": round(lasso_datagen_sec, 4),
+                "lasso_cc_verdict": overall_verdict,
+                "lasso_cc_is_neq": overall_verdict.startswith("NEQ"),
+                "lasso_cc_datagen_ms": lasso_cc_datagen_ms,
+                "lasso_cc_time_sec": round(lasso_cc_datagen_sec, 4),
+                "pred_datagen_ms": round(pred_datagen_sec * 1000.0, 2),
                 "elapsed_ms": elapsed_ms,
+                "datagen_ms": lasso_datagen_ms,
+                "time_sec": round(primary_sec, 4),
                 "num_datasets": len(all_datasets_out),
                 "killing_dataset": killing_dataset,
                 "datasets": all_datasets_out,
+                "static_dataset": static_dataset,
                 "gold_sql_pretty": format_sql_pretty(gold_sql),
                 "pred_sql_pretty": format_sql_pretty(pred_sql) if pred_sql else "",
             })
@@ -1097,11 +1277,373 @@ class LassoWebHandler(http.server.BaseHTTPRequestHandler):
             "tool_comparison": tool_comparison,
         })
 
+    def handle_api_lasso_opt_presets(self):
+        if get_presets_payload is None:
+            self.send_json({"error": "LASSO-Opt backend service is unavailable."}, status=500)
+            return
+        try:
+            self.send_json(get_presets_payload())
+        except Exception as ex:
+            self.send_json({"error": f"Failed to load LASSO-Opt presets: {ex}"}, status=500)
+
+    def handle_api_lasso_opt_models(self, qs):
+        if get_available_models is None:
+            self.send_json({"error": "LASSO-Opt backend service is unavailable."}, status=500)
+            return
+        try:
+            refresh = (qs.get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes")
+            self.send_json(get_available_models(force_refresh=refresh))
+        except Exception as ex:
+            self.send_json({"error": f"Failed to fetch models: {ex}"}, status=500)
+
+    def handle_api_lasso_opt_stream(self):
+        if not self.enforce_rate_limit(
+            "lasso_opt",
+            [
+                (20, 10.0),
+                (60, 60.0),
+            ],
+        ):
+            return
+
+        if stream_lasso_opt_workflow is None:
+            self.send_json({"error": "LASSO-Opt backend service is unavailable."}, status=500)
+            return
+
+        try:
+            content_len = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.send_json({"error": "Invalid Content-Length header."}, status=400)
+            return
+
+        if content_len > MAX_REQUEST_BODY_BYTES * 2:
+            self.send_json({"error": "Request payload too large."}, status=413)
+            return
+
+        try:
+            raw_body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
+            body = json.loads(raw_body)
+        except Exception as ex:
+            self.send_json({"error": f"Invalid JSON request: {ex}"}, status=400)
+            return
+
+        if not _LASSO_OPT_SEMAPHORE.acquire(blocking=False):
+            self.send_json(
+                {
+                    "error": "Another LASSO-Opt workflow is currently running. Please wait a few seconds.",
+                    "retry_after": 4,
+                },
+                status=429,
+                extra_headers={"Retry-After": "4"},
+            )
+            return
+
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            client_disconnected = False
+
+            def emit_sse(event_name: str, payload: dict) -> None:
+                nonlocal client_disconnected
+                if client_disconnected:
+                    return
+                try:
+                    msg = f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
+                    self.wfile.write(msg.encode("utf-8"))
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    client_disconnected = True
+
+            stream_lasso_opt_workflow(body, emit_sse)
+        except Exception as ex:
+            try:
+                err_frame = f"event: workflow_error\ndata: {json.dumps({'message': str(ex)}, ensure_ascii=False, default=str)}\n\n"
+                self.wfile.write(err_frame.encode("utf-8"))
+                self.wfile.flush()
+            except Exception:
+                pass
+        finally:
+            _LASSO_OPT_SEMAPHORE.release()
+
+    def _parse_er_baseline_request(self):
+        """Validate and parse JSON payload for `/api/er/baselines*` endpoints."""
+        try:
+            content_len = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.send_json({"error": "Invalid Content-Length header."}, status=400)
+            return None
+
+        if content_len > MAX_REQUEST_BODY_BYTES:
+            self.send_json(
+                {"error": f"Request payload too large (max {MAX_REQUEST_BODY_BYTES // 1024} KB)."},
+                status=413,
+            )
+            return None
+
+        try:
+            raw_body = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
+            body = json.loads(raw_body)
+        except Exception as ex:
+            self.send_json({"error": f"Invalid JSON request: {ex}"}, status=400)
+            return None
+
+        schema_ddl = str(body.get("schema") or "").strip()
+        gold_sql = str(body.get("gold_sql") or "").strip()
+        pred_sql = str(body.get("prediction_sql") or "").strip()
+        header_key = str(self.headers.get("X-Gemini-Api-Key") or "").strip()
+        body_key = str(body.get("gemini_api_key") or body.get("api_key") or "").strip()
+        gemini_api_key = body_key or header_key
+
+        if not schema_ddl or not gold_sql or not pred_sql:
+            self.send_json(
+                {"error": "Database Schema (DDL), Reference SQL, and Candidate SQL are all required."},
+                status=400,
+            )
+            return None
+
+        if (
+            len(schema_ddl) > MAX_SQL_INPUT_CHARS
+            or len(gold_sql) > MAX_SQL_INPUT_CHARS
+            or len(pred_sql) > MAX_SQL_INPUT_CHARS
+        ):
+            self.send_json(
+                {"error": f"Schema or SQL query exceeds maximum length ({MAX_SQL_INPUT_CHARS} characters)."},
+                status=400,
+            )
+            return None
+
+        raw_timeout = body.get("timeout_sec", DEFAULT_BASELINE_TIMEOUT_SEC)
+        try:
+            timeout_s = max(3.0, min(float(raw_timeout), 60.0))
+        except (TypeError, ValueError):
+            timeout_s = DEFAULT_BASELINE_TIMEOUT_SEC
+
+        requested_tools = body.get("tools")
+        if requested_tools is not None and not isinstance(requested_tools, list):
+            self.send_json({"error": "'tools' must be a list of tool identifiers."}, status=400)
+            return None
+
+        sample_sql = str(body.get("static_insert_sql") or "").strip()
+        if not sample_sql:
+            sample_sql = BUILTIN_STATIC_INSERTS_BY_SCHEMA.get(
+                _canonical_static_schema(schema_ddl), ""
+            )
+
+        return {
+            "schema_ddl": schema_ddl,
+            "gold_sql": gold_sql,
+            "pred_sql": pred_sql,
+            "gemini_api_key": gemini_api_key,
+            "sample_sql": sample_sql,
+            "timeout_s": timeout_s,
+            "requested_tools": requested_tools,
+        }
+
+    def handle_api_er_tools(self):
+        if get_er_tools_metadata is None:
+            self.send_json({"error": "Equivalence baseline timing service is unavailable."}, status=500)
+            return
+        self.send_json(get_er_tools_metadata())
+
+    def handle_api_er_single_baseline(self, tool_id: str):
+        if not self.enforce_rate_limit("er_baseline_single", [(20, 10.0), (60, 60.0)]):
+            return
+        if run_single_baseline_tool is None:
+            self.send_json({"error": "Equivalence baseline timing service is unavailable."}, status=500)
+            return
+        tid = (tool_id or "").strip().lower()
+        if tid not in BASELINE_TOOL_BY_ID:
+            self.send_json({"error": f"Unknown baseline tool '{tid}'."}, status=404)
+            return
+
+        req = self._parse_er_baseline_request()
+        if req is None:
+            return
+
+        if not _ER_BASELINES_SEMAPHORE.acquire(timeout=ER_BASELINES_WAIT_TIMEOUT_SEC):
+            self.send_json(
+                {
+                    "error": "Server is currently running other baseline evaluations. Please retry shortly.",
+                    "retry_after": 3,
+                },
+                status=429,
+                extra_headers={"Retry-After": "3"},
+            )
+            return
+
+        try:
+            res = run_single_baseline_tool(
+                tool_id=tid,
+                schema_ddl=req["schema_ddl"],
+                gold_sql=req["gold_sql"],
+                pred_sql=req["pred_sql"],
+                gemini_api_key=req["gemini_api_key"],
+                sample_sql=req["sample_sql"],
+                timeout_s=req["timeout_s"],
+            )
+            self.send_json(res)
+        finally:
+            _ER_BASELINES_SEMAPHORE.release()
+
+    def handle_api_er_baselines(self):
+        if not self.enforce_rate_limit("er_baselines", [(12, 10.0), (30, 60.0)]):
+            return
+        if run_all_baselines is None:
+            self.send_json({"error": "Equivalence baseline timing service is unavailable."}, status=500)
+            return
+
+        req = self._parse_er_baseline_request()
+        if req is None:
+            return
+
+        if not _ER_BASELINES_SEMAPHORE.acquire(timeout=ER_BASELINES_WAIT_TIMEOUT_SEC):
+            self.send_json(
+                {
+                    "error": "Server is currently running other baseline evaluations. Please retry shortly.",
+                    "retry_after": 3,
+                },
+                status=429,
+                extra_headers={"Retry-After": "3"},
+            )
+            return
+
+        try:
+            payload = run_all_baselines(
+                schema_ddl=req["schema_ddl"],
+                gold_sql=req["gold_sql"],
+                pred_sql=req["pred_sql"],
+                gemini_api_key=req["gemini_api_key"],
+                sample_sql=req["sample_sql"],
+                requested_tools=req["requested_tools"],
+                timeout_s=req["timeout_s"],
+            )
+            self.send_json(payload)
+        finally:
+            _ER_BASELINES_SEMAPHORE.release()
+
+    def handle_api_er_baselines_stream(self):
+        if not self.enforce_rate_limit("er_baselines", [(12, 10.0), (30, 60.0)]):
+            return
+        if run_all_baselines is None:
+            self.send_json({"error": "Equivalence baseline timing service is unavailable."}, status=500)
+            return
+
+        req = self._parse_er_baseline_request()
+        if req is None:
+            return
+
+        if not _ER_BASELINES_SEMAPHORE.acquire(timeout=ER_BASELINES_WAIT_TIMEOUT_SEC):
+            self.send_json(
+                {
+                    "error": "Server is currently running other baseline evaluations. Please retry shortly.",
+                    "retry_after": 3,
+                },
+                status=429,
+                extra_headers={"Retry-After": "3"},
+            )
+            return
+
+        cancel_event = threading.Event()
+        stream_done = threading.Event()
+        write_lock = threading.Lock()
+        conn_sock = self.connection
+
+        def _watch_sse_disconnect() -> None:
+            peek_flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
+            while not stream_done.is_set() and not cancel_event.is_set():
+                try:
+                    readable, _, _ = select.select([conn_sock], [], [], 0.2)
+                    if not readable or stream_done.is_set():
+                        continue
+                    chunk = conn_sock.recv(1, peek_flags)
+                    if chunk == b"":
+                        cancel_event.set()
+                        return
+                    # Non-empty unread bytes; stop peeking so select() does not spin.
+                    return
+                except BlockingIOError:
+                    continue
+                except (ConnectionResetError, BrokenPipeError, ValueError, OSError):
+                    cancel_event.set()
+                    return
+
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            threading.Thread(target=_watch_sse_disconnect, daemon=True).start()
+
+            def emit_sse(event_name: str, payload: dict) -> None:
+                if cancel_event.is_set():
+                    return
+                with write_lock:
+                    if cancel_event.is_set():
+                        return
+                    try:
+                        frame = (
+                            f"event: {event_name}\n"
+                            f"data: {json.dumps(payload, ensure_ascii=False, default=str)}\n\n"
+                        )
+                        self.wfile.write(frame.encode("utf-8"))
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        cancel_event.set()
+
+            run_all_baselines(
+                schema_ddl=req["schema_ddl"],
+                gold_sql=req["gold_sql"],
+                pred_sql=req["pred_sql"],
+                gemini_api_key=req["gemini_api_key"],
+                sample_sql=req["sample_sql"],
+                requested_tools=req["requested_tools"],
+                timeout_s=req["timeout_s"],
+                on_event=emit_sse,
+                cancel_event=cancel_event,
+            )
+        except Exception as ex:
+            cancel_event.set()
+            try:
+                err_frame = (
+                    f"event: baselines_error\n"
+                    f"data: {json.dumps({'message': str(ex)}, ensure_ascii=False, default=str)}\n\n"
+                )
+                self.wfile.write(err_frame.encode("utf-8"))
+                self.wfile.flush()
+            except Exception:
+                pass
+        finally:
+            stream_done.set()
+            cancel_event.set()
+            _ER_BASELINES_SEMAPHORE.release()
+
     def do_POST(self):
         parsed = urlparse(self.path)
-        path = unquote(parsed.path)
-        if path == "/api/try_lasso":
+        path = unquote(parsed.path).rstrip("/") or "/"
+        if path in ("/api/try_lasso", "/api/er/refute"):
             self.handle_api_try_lasso()
+            return
+        if path == "/api/er/baselines":
+            self.handle_api_er_baselines()
+            return
+        if path == "/api/er/baselines/stream":
+            self.handle_api_er_baselines_stream()
+            return
+        if path.startswith("/api/er/baselines/"):
+            tool_id = path[len("/api/er/baselines/") :]
+            if tool_id and "/" not in tool_id:
+                self.handle_api_er_single_baseline(tool_id)
+                return
+        if path == "/api/lasso_opt_stream":
+            self.handle_api_lasso_opt_stream()
             return
         self.send_error(404, f"Not found: {html.escape(path)}")
 
@@ -1114,7 +1656,7 @@ class LassoWebHandler(http.server.BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         # 1. Pages
-        if path in ("/", "/index.html"):
+        if path in ("/", "/index.html", "/demo", "/demo.html"):
             self.send_file_response(os.path.join(WEB_DIR, "pages", "index.html"))
             return
 
@@ -1123,9 +1665,29 @@ class LassoWebHandler(http.server.BaseHTTPRequestHandler):
             return
 
         # 2. API Endpoints (protected by per-IP rate limit)
-        if path in ("/api/summary", "/analysis_summary.json", "/api/lasso_exclusive", "/api/query_detail"):
+        if path in (
+            "/api/summary",
+            "/analysis_summary.json",
+            "/api/lasso_exclusive",
+            "/api/query_detail",
+            "/api/lasso_opt_presets",
+            "/api/lasso_opt_models",
+            "/api/er/tools",
+        ):
             if not self.enforce_rate_limit("api_read", [(API_RATE_LIMIT_PER_MIN, 60.0)]):
                 return
+
+        if path == "/api/er/tools":
+            self.handle_api_er_tools()
+            return
+
+        if path == "/api/lasso_opt_presets":
+            self.handle_api_lasso_opt_presets()
+            return
+
+        if path == "/api/lasso_opt_models":
+            self.handle_api_lasso_opt_models(qs)
+            return
 
         if path in ("/api/summary", "/analysis_summary.json"):
             self.send_json(CACHE.get_summary_payload())

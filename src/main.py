@@ -7,15 +7,17 @@ Orchestrates schema parsing, AST parsing, attack strategy execution, dataset gen
 and execution testing against candidate mutant queries.
 """
 
-import importlib
-import inspect
-import pkgutil
-import hashlib
-import os
-import sys
-import time
 import contextlib
 import functools
+import hashlib
+import importlib
+import inspect
+import logging
+import os
+import pkgutil
+import sys
+import time
+from typing import Any, Iterable
 
 sql_tester_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'sql-execution-tester')
 if sql_tester_path not in sys.path:
@@ -27,12 +29,16 @@ except ImportError:
     execution_test_batch = None
 
 from models import Dataset
+from dataset_generator import clear_dataset_cache, ensure_dataset_uniqueness, generate_base_dataset
 from dataset_generator.value_generator import DataFactory
 from parser import parse_sql_to_ast, parse_ddl_to_schema
 from sql_serializer import generate_inserts
 from dataset_generator.augmentation import repair_orphan_rows
+from z3_solver import clear_z3_cache
 from attacks.base import AttackStrategy
 import attacks
+
+logger = logging.getLogger(__name__)
 
 
 @functools.lru_cache(maxsize=None)
@@ -53,9 +59,42 @@ def load_attacks() -> list[AttackStrategy]:
     return strategies
 
 
+def merge_datasets(*suites: Iterable[Dataset | dict[str, Any]], drop_empty: bool = False) -> list[Dataset]:
+    """
+    Union one or more dataset suites, deduplicate by exact INSERT statements,
+    merge strategy names/tags, and place base datasets first.
+    """
+    unique_datasets: dict[tuple[str, ...], Dataset] = {}
+    for suite in suites:
+        for item in suite or []:
+            ds = item if isinstance(item, Dataset) else Dataset.from_dict(item)
+            if drop_empty and not ds.insert_statements:
+                continue
+            signature = tuple(sorted(ds.insert_statements))
+            if signature in unique_datasets:
+                existing = unique_datasets[signature]
+                for strat in (s.strip() for s in ds.strategy_name.split(",") if s.strip()):
+                    if strat not in existing.strategy_name:
+                        existing.strategy_name = f"{existing.strategy_name}, {strat}".strip(", ")
+                for tag in ds.tags:
+                    if tag not in existing.tags:
+                        existing.tags.append(tag)
+            else:
+                unique_datasets[signature] = Dataset(
+                    strategy_name=ds.strategy_name,
+                    data=ds.data,
+                    tags=list(ds.tags),
+                    description=ds.description,
+                    insert_statements=list(ds.insert_statements),
+                )
 
-from dataset_generator import clear_dataset_cache, ensure_dataset_uniqueness, generate_base_dataset
-from z3_solver import clear_z3_cache
+    def is_base_dataset(ds: Dataset) -> bool:
+        return "base_dataset" in ds.tags or "BaseDatasetStrategy" in ds.strategy_name
+
+    base_datasets = [ds for ds in unique_datasets.values() if is_base_dataset(ds)]
+    other_datasets = [ds for ds in unique_datasets.values() if not is_base_dataset(ds)]
+    return base_datasets + other_datasets
+
 
 def generate_test_data(ddl_string: str, query_string: str, seed: int = 42) -> list[Dataset]:
     """
@@ -85,7 +124,7 @@ def generate_test_data(ddl_string: str, query_string: str, seed: int = 42) -> li
         base_ds.insert_statements = generate_inserts(schema, base_ds)
         results.append(base_ds)
     except Exception as e:
-        print(f"Base dataset generation failed: {e}")
+        logger.debug("Base dataset generation failed: %s", e)
 
     for strategy in loaded_attacks:
         if strategy.is_applicable(schema, parsed_query):
@@ -102,29 +141,9 @@ def generate_test_data(ddl_string: str, query_string: str, seed: int = 42) -> li
                     dataset.insert_statements = generate_inserts(schema, dataset)
                 results.extend(ds_list)
             except Exception as e:
-                # Log the error and continue
-                print(f"Strategy {strategy.__class__.__name__} failed: {e}")
-            
-    # Deduplicate datasets based on exact insert statements
-    unique_datasets = {}
-    for ds in results:
-        signature = tuple(sorted(ds.insert_statements))
-        if signature in unique_datasets:
-            existing = unique_datasets[signature]
-            if ds.strategy_name not in existing.strategy_name:
-                existing.strategy_name += f", {ds.strategy_name}"
-            for tag in ds.tags:
-                if tag not in existing.tags:
-                    existing.tags.append(tag)
-        else:
-            unique_datasets[signature] = ds
+                logger.debug("Strategy %s failed: %s", strategy.__class__.__name__, e)
 
-    def is_base_dataset(ds: Dataset) -> bool:
-        return "base_dataset" in ds.tags or "BaseDatasetStrategy" in ds.strategy_name
-
-    base_datasets = [ds for ds in unique_datasets.values() if is_base_dataset(ds)]
-    other_datasets = [ds for ds in unique_datasets.values() if not is_base_dataset(ds)]
-    return base_datasets + other_datasets
+    return merge_datasets(results)
 
 
 def generate_test_data_with_meta(ddl_string: str, query_string: str) -> tuple[list[Dataset], dict]:

@@ -44,7 +44,13 @@ def build_alias_to_table(parsed_query: Dict[str, Any]) -> Dict[str, str]:
     return alias_to_table
 
 
+def _is_numeric_str(v: Any) -> bool:
+    return isinstance(v, str) and bool(v) and v.lstrip("-").replace(".", "", 1).isdigit()
+
+
 def safe_min(a, b):
+    if _is_numeric_str(a) and _is_numeric_str(b):
+        return a if float(a) <= float(b) else b
     if type(a) == type(b): return min(a, b)
     try:
         return min(float(a), float(b))
@@ -52,6 +58,8 @@ def safe_min(a, b):
         return min(str(a), str(b))
 
 def safe_max(a, b):
+    if _is_numeric_str(a) and _is_numeric_str(b):
+        return a if float(a) >= float(b) else b
     if type(a) == type(b): return max(a, b)
     try:
         return max(float(a), float(b))
@@ -74,16 +82,67 @@ def find_column_equivalence_roots(
     seen: Set[Tuple[str, str]] = set()
     if not ast_node:
         return roots
+    root_ast = ast_node
+    while root_ast.parent:
+        root_ast = root_ast.parent
     for node in ast_node.walk():
         actual = node[0] if isinstance(node, tuple) else node
         if isinstance(actual, exp.Column):
             t_alias = actual.table
             col_name = actual.name
-            tables_to_check = (
-                [t_alias]
-                if (t_alias and t_alias.upper() in alias_to_table)
-                else list(alias_to_table.keys())
-            )
+            if t_alias and t_alias.upper() in alias_to_table:
+                tables_to_check = [t_alias]
+            elif t_alias:
+                target_sq_names = {t_alias.upper()}
+                for t_ref in root_ast.find_all(exp.Table):
+                    if (t_ref.alias or "").upper() == t_alias.upper() and t_ref.name:
+                        target_sq_names.add(t_ref.name.upper())
+                scoped_aliases: List[str] = []
+                visited_sq: Set[str] = set()
+                queue_sq = list(target_sq_names)
+                while queue_sq:
+                    curr_sq_name = queue_sq.pop(0)
+                    if curr_sq_name in visited_sq:
+                        continue
+                    visited_sq.add(curr_sq_name)
+                    for sq in root_ast.find_all((exp.Subquery, exp.CTE)):
+                        if (sq.alias or "").upper() == curr_sq_name:
+                            for t_node in sq.find_all(exp.Table):
+                                eff_a = (t_node.alias or t_node.name or "").upper()
+                                if eff_a in alias_to_table:
+                                    if eff_a not in scoped_aliases:
+                                        scoped_aliases.append(eff_a)
+                                elif t_node.name:
+                                    queue_sq.append(t_node.name.upper())
+                tables_to_check = scoped_aliases if scoped_aliases else list(alias_to_table.keys())
+            else:
+                tables_to_check = list(alias_to_table.keys())
+            sym_tbl = getattr(equiv, "symbol_table", None)
+            if sym_tbl is not None:
+                valid_tables = [t for t in tables_to_check if col_key(t, col_name) in sym_tbl]
+                if valid_tables:
+                    tables_to_check = valid_tables
+                else:
+                    aliased_cols: List[exp.Column] = []
+                    for sq in root_ast.find_all((exp.Subquery, exp.CTE)):
+                        sub_sel = sq.this if isinstance(sq.this, exp.Select) else sq.find(exp.Select)
+                        if not sub_sel:
+                            continue
+                        for expr in sub_sel.expressions or []:
+                            if (
+                                isinstance(expr, exp.Alias)
+                                and (expr.alias or "").upper() == col_name.upper()
+                                and isinstance(expr.this, exp.Column)
+                                and (expr.this.name or "").upper() != col_name.upper()
+                            ):
+                                aliased_cols.append(expr.this)
+                    if aliased_cols:
+                        for ac in aliased_cols:
+                            for r in find_column_equivalence_roots(ac, equiv, alias_to_table):
+                                if r not in seen:
+                                    seen.add(r)
+                                    roots.append(r)
+                        continue
             for t in tables_to_check:
                 root = equiv.find(col_key(t, col_name))
                 if root not in seen:
@@ -1620,12 +1679,12 @@ def extract_ratio_comparison_patterns(
         curr = node
         factor = Fraction(1)
         while curr is not None:
-            if isinstance(curr, (exp.Alias, exp.Paren, exp.Cast, exp.TryCast, exp.Round)):
+            if isinstance(curr, (exp.Alias, exp.Paren, exp.Cast, exp.TryCast, exp.Round, exp.Nullif)):
                 curr = curr.this
                 continue
             if (
                 isinstance(curr, exp.Anonymous)
-                and (curr.name or "").lower() == "round"
+                and (curr.name or "").lower() in ("round", "nullif")
                 and (curr.expressions or [])
             ):
                 curr = curr.expressions[0]
@@ -1663,12 +1722,12 @@ def extract_ratio_comparison_patterns(
         eff_op = op_name
 
         while curr is not None:
-            if isinstance(curr, (exp.Alias, exp.Paren, exp.Cast, exp.TryCast, exp.Round)):
+            if isinstance(curr, (exp.Alias, exp.Paren, exp.Cast, exp.TryCast, exp.Round, exp.Nullif)):
                 curr = curr.this
                 continue
             if (
                 isinstance(curr, exp.Anonymous)
-                and (curr.name or "").lower() == "round"
+                and (curr.name or "").lower() in ("round", "nullif")
                 and (curr.expressions or [])
             ):
                 curr = curr.expressions[0]
@@ -1793,37 +1852,73 @@ def extract_ratio_comparison_patterns(
 
         if isinstance(num_core, exp.Column) and isinstance(denom_core, exp.Add):
             res_num = resolve_query_column(schema, parsed_query, num_core.table, num_core.name)
-            l_col, _ = _unwrap_scaled_expr(denom_core.left)
-            r_col, _ = _unwrap_scaled_expr(denom_core.right)
-            if res_num and isinstance(l_col, exp.Column) and isinstance(r_col, exp.Column):
+            l_col, l_factor = _unwrap_scaled_expr(denom_core.left)
+            r_col, r_factor = _unwrap_scaled_expr(denom_core.right)
+            if (
+                res_num
+                and isinstance(l_col, exp.Column)
+                and isinstance(r_col, exp.Column)
+                and l_factor > 0
+                and r_factor > 0
+            ):
                 res_l = resolve_query_column(schema, parsed_query, l_col.table, l_col.name)
                 res_r = resolve_query_column(schema, parsed_query, r_col.table, r_col.name)
                 if res_l == res_num and res_r and res_r != res_num:
-                    return {
-                        "num_table": res_num[0],
-                        "num_column": res_num[1],
-                        "num_alias": (num_core.table or "").upper(),
-                        "denom_table": res_r[0],
-                        "denom_column": res_r[1],
-                        "denom_alias": (r_col.table or "").upper(),
-                        "ratio": ratio,
-                        "total_scale": total_scale,
-                        "op": eff_op,
-                        "mode": "share_add",
-                    }
+                    if l_factor == 1 and r_factor == 1:
+                        return {
+                            "num_table": res_num[0],
+                            "num_column": res_num[1],
+                            "num_alias": (num_core.table or "").upper(),
+                            "denom_table": res_r[0],
+                            "denom_column": res_r[1],
+                            "denom_alias": (r_col.table or "").upper(),
+                            "ratio": ratio,
+                            "total_scale": total_scale,
+                            "op": eff_op,
+                            "mode": "share_add",
+                        }
+                    if 0 < ratio * l_factor < 1:
+                        eff_ratio = (ratio * r_factor) / (1 - ratio * l_factor)
+                        return {
+                            "num_table": res_num[0],
+                            "num_column": res_num[1],
+                            "num_alias": (num_core.table or "").upper(),
+                            "denom_table": res_r[0],
+                            "denom_column": res_r[1],
+                            "denom_alias": (r_col.table or "").upper(),
+                            "ratio": eff_ratio,
+                            "total_scale": total_scale,
+                            "op": eff_op,
+                            "mode": "direct",
+                        }
                 if res_r == res_num and res_l and res_l != res_num:
-                    return {
-                        "num_table": res_num[0],
-                        "num_column": res_num[1],
-                        "num_alias": (num_core.table or "").upper(),
-                        "denom_table": res_l[0],
-                        "denom_column": res_l[1],
-                        "denom_alias": (l_col.table or "").upper(),
-                        "ratio": ratio,
-                        "total_scale": total_scale,
-                        "op": eff_op,
-                        "mode": "share_add",
-                    }
+                    if l_factor == 1 and r_factor == 1:
+                        return {
+                            "num_table": res_num[0],
+                            "num_column": res_num[1],
+                            "num_alias": (num_core.table or "").upper(),
+                            "denom_table": res_l[0],
+                            "denom_column": res_l[1],
+                            "denom_alias": (l_col.table or "").upper(),
+                            "ratio": ratio,
+                            "total_scale": total_scale,
+                            "op": eff_op,
+                            "mode": "share_add",
+                        }
+                    if 0 < ratio * r_factor < 1:
+                        eff_ratio = (ratio * l_factor) / (1 - ratio * r_factor)
+                        return {
+                            "num_table": res_num[0],
+                            "num_column": res_num[1],
+                            "num_alias": (num_core.table or "").upper(),
+                            "denom_table": res_l[0],
+                            "denom_column": res_l[1],
+                            "denom_alias": (l_col.table or "").upper(),
+                            "ratio": eff_ratio,
+                            "total_scale": total_scale,
+                            "op": eff_op,
+                            "mode": "direct",
+                        }
 
         return None
 

@@ -16,7 +16,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import sqlglot.expressions as exp
 
 from dataset_generator.value_generator import generate_unique_value_for_column
-from dataset_generator.constraint_solver import solve_check_constraint_value, _eval_sqlglot_ast_python
+from dataset_generator.constraint_solver import (
+    get_check_constraints_for_column,
+    solve_check_constraint_value,
+    _eval_sqlglot_ast_python,
+)
 from dataset_generator.resolver import _step_above, _step_below
 from dataset_generator.types import ColumnSpec, UnionFind, col_key
 from models import Column, Schema, Table
@@ -122,18 +126,92 @@ def is_duplicate_row(
         return any(existing == row for existing in existing_rows)
 
 
+class RowDuplicateTracker:
+    """
+    O(1) hash-indexed duplicate tracker matching ``is_duplicate_row`` semantics.
+    """
+
+    def __init__(
+        self,
+        table: Optional[Table] = None,
+        unique_cols: Optional[List[str]] = None,
+        existing_rows: Optional[List[dict]] = None,
+    ) -> None:
+        self.table = table
+        if table is not None:
+            self.pk_cols = [c.name for c in table.columns if c.is_primary_key]
+            self.standalone_unique = [
+                c.name
+                for c in table.columns
+                if c.is_unique and (not c.is_primary_key or len(self.pk_cols) > 1)
+            ]
+        else:
+            self.pk_cols = []
+            self.standalone_unique = list(unique_cols or [])
+        self.use_full_row = not self.pk_cols and not self.standalone_unique
+        self.seen_pks: Set[Tuple[Any, ...]] = set()
+        self.seen_uniques: Dict[str, Set[Any]] = {uc: set() for uc in self.standalone_unique}
+        self.seen_full_rows: Set[Tuple[Tuple[str, Any], ...]] = set()
+        if existing_rows:
+            for r in existing_rows:
+                self.record(r)
+
+    @staticmethod
+    def _hashable(v: Any) -> Any:
+        if isinstance(v, list):
+            return tuple(v)
+        if isinstance(v, dict):
+            return tuple(sorted(v.items()))
+        return v
+
+    def is_duplicate(self, row: dict) -> bool:
+        if self.pk_cols:
+            pk_tuple = tuple(self._hashable(row.get(c)) for c in self.pk_cols)
+            if all(v is not None for v in pk_tuple) and pk_tuple in self.seen_pks:
+                return True
+        if self.standalone_unique:
+            for uc in self.standalone_unique:
+                v = self._hashable(row.get(uc))
+                if v is not None and v in self.seen_uniques[uc]:
+                    return True
+        if self.use_full_row:
+            full_key = tuple(sorted((k, self._hashable(v)) for k, v in row.items()))
+            if full_key in self.seen_full_rows:
+                return True
+        return False
+
+    def record(self, row: dict) -> None:
+        if self.pk_cols:
+            pk_tuple = tuple(self._hashable(row.get(c)) for c in self.pk_cols)
+            if all(v is not None for v in pk_tuple):
+                self.seen_pks.add(pk_tuple)
+        if self.standalone_unique:
+            for uc in self.standalone_unique:
+                v = self._hashable(row.get(uc))
+                if v is not None:
+                    self.seen_uniques[uc].add(v)
+        if self.use_full_row:
+            full_key = tuple(sorted((k, self._hashable(v)) for k, v in row.items()))
+            self.seen_full_rows.add(full_key)
+
+
 def _apply_check_with_context(
     val: Any, root: Tuple[str, str], row_context: dict,
     equiv: UnionFind, schema: Schema, table_name: str,
     disallowed: Optional[set] = None,
     specs: Optional[Dict[Tuple[str, str], ColumnSpec]] = None,
+    precomputed_equiv_targets: Optional[List[Tuple[str, str, Column]]] = None,
 ) -> Any:
     """
     Apply cross-column CHECK constraints and query intra-table comparison
     predicates using previously assigned column values as row context.
     """
     has_spec_checks = bool(specs and root in specs and specs[root].check_exprs)
-    has_schema_checks = any(t.check_constraints for t in schema.tables.values())
+    has_schema_checks = (
+        bool(precomputed_equiv_targets)
+        if precomputed_equiv_targets is not None
+        else any(t.check_constraints for t in schema.tables.values())
+    )
     if not has_spec_checks and not has_schema_checks:
         return val
 
@@ -145,24 +223,36 @@ def _apply_check_with_context(
             expr = cc.get("expression")
             cc_col = (cc.get("column") or "").upper()
             if expr is not None:
-                ref_cols = {c.name.upper() for c in expr.find_all(exp.Column) if c.name and c.name.upper() != cc_col}
+                if "_cached_ref_cols" not in cc:
+                    cc["_cached_ref_cols"] = {
+                        c.name.upper() for c in expr.find_all(exp.Column) if c.name
+                    }
+                ref_cols = cc["_cached_ref_cols"] - ({cc_col} if cc_col else set())
                 if not ref_cols.issubset(rc_upper_keys):
                     continue
             ready_extra_checks.append(cc)
 
     if has_schema_checks or ready_extra_checks:
         solved_any = False
-        for (a_iter, c_iter) in equiv.parent.keys():
-            if equiv.find((a_iter, c_iter)) == root:
-                st = schema.find_table(a_iter)
-                if st:
-                    col = schema.find_column(st, c_iter)
-                    if col:
-                        val = solve_check_constraint_value(
-                            schema, st, c_iter, col, val, disallowed_values=disallowed, row_context=row_context,
-                            extra_checks=ready_extra_checks
-                        )
-                        solved_any = True
+        if precomputed_equiv_targets is not None:
+            for st, c_iter, col_obj in precomputed_equiv_targets:
+                val = solve_check_constraint_value(
+                    schema, st, c_iter, col_obj, val, disallowed_values=disallowed, row_context=row_context,
+                    extra_checks=ready_extra_checks
+                )
+                solved_any = True
+        else:
+            for (a_iter, c_iter) in equiv.parent.keys():
+                if equiv.find((a_iter, c_iter)) == root:
+                    st = schema.find_table(a_iter)
+                    if st:
+                        col = schema.find_column(st, c_iter)
+                        if col:
+                            val = solve_check_constraint_value(
+                                schema, st, c_iter, col, val, disallowed_values=disallowed, row_context=row_context,
+                                extra_checks=ready_extra_checks
+                            )
+                            solved_any = True
         if not solved_any and ready_extra_checks and val is not None and table_name:
             st = schema.find_table(table_name)
             col = schema.find_column(st, root[1]) if st else None
@@ -178,7 +268,11 @@ def _apply_check_with_context(
             expr = cc.get("expression")
             col = spec.column
             if expr and col:
-                ref_cols = {c.name.upper() for c in expr.find_all(exp.Column) if c.name and c.name.upper() != col.name.upper()}
+                if "_cached_ref_cols" not in cc:
+                    cc["_cached_ref_cols"] = {
+                        c.name.upper() for c in expr.find_all(exp.Column) if c.name
+                    }
+                ref_cols = cc["_cached_ref_cols"] - {col.name.upper()}
                 if not ref_cols.issubset(rc_upper_keys):
                     continue
                 try:
@@ -240,58 +334,177 @@ def materialize_rows(
     """
     unique_cols = [c.name for c in table.columns if c.is_primary_key or c.is_unique]
     rows: List[Dict[str, Any]] = []
-    has_any_checks = any(t.check_constraints for t in schema.tables.values()) or bool(
-        specs and any(s.check_exprs for s in specs.values())
+    dup_tracker = RowDuplicateTracker(table=table, unique_cols=unique_cols)
+
+    col_roots: Dict[str, Tuple[str, str]] = {
+        col.name: equiv.find(col_key(alias, col.name)) for col in table.columns
+    }
+    unique_roots = set(col_roots.values())
+    root_equiv_targets: Dict[Tuple[str, str], List[Tuple[str, str, Column]]] = {}
+    root_all_ccs: Dict[Tuple[str, str], List[dict]] = {}
+    col_has_checks: Dict[str, bool] = {}
+    col_has_multi_checks: Dict[str, bool] = {}
+    has_multi_col_checks = False
+
+    any_schema_checks = any(t.check_constraints for t in schema.tables.values())
+    any_root_spec_checks = bool(
+        specs and any(r in specs and specs[r].check_exprs for r in unique_roots)
     )
+    if any_schema_checks or any_root_spec_checks:
+        raw_targets_by_root: Dict[Tuple[str, str], List[Tuple[str, str, Column]]] = {}
+        for (a_iter, c_iter) in equiv.parent.keys():
+            r_iter = equiv.find((a_iter, c_iter))
+            if r_iter in unique_roots:
+                st = schema.find_table(a_iter)
+                if st:
+                    col_obj = schema.find_column(st, c_iter)
+                    if col_obj:
+                        raw_targets_by_root.setdefault(r_iter, []).append((st, c_iter, col_obj))
+
+        for root in unique_roots:
+            spec_checks = (specs[root].check_exprs if (specs and root in specs and specs[root].check_exprs) else [])
+            active_targets: List[Tuple[str, str, Column]] = []
+            schema_ccs: List[dict] = []
+            for st, c_iter, col_obj in raw_targets_by_root.get(root, []):
+                ccs = get_check_constraints_for_column(schema, st, c_iter) if any_schema_checks else []
+                if ccs or spec_checks:
+                    active_targets.append((st, c_iter, col_obj))
+                    schema_ccs.extend(ccs)
+            root_equiv_targets[root] = active_targets
+            root_all_ccs[root] = list(schema_ccs) + list(spec_checks)
+
+    for col in table.columns:
+        root = col_roots[col.name]
+        all_ccs = root_all_ccs.get(root, [])
+        has_cc = bool(all_ccs)
+        col_has_checks[col.name] = has_cc
+        col_is_multi = False
+        if has_cc:
+            for cc in all_ccs:
+                expr = cc.get("expression")
+                if expr is not None:
+                    if "_cached_ref_cols" not in cc:
+                        cc["_cached_ref_cols"] = {
+                            c.name.upper() for c in expr.find_all(exp.Column) if c.name
+                        }
+                    ref_cols = cc["_cached_ref_cols"]
+                    if len(ref_cols) > 1 or (ref_cols and col.name.upper() not in ref_cols):
+                        col_is_multi = True
+                        has_multi_col_checks = True
+        col_has_multi_checks[col.name] = col_is_multi
+
+    check_cols = [col for col in table.columns if col_has_checks.get(col.name)]
+    multi_check_cols = [col for col in table.columns if col_has_multi_checks.get(col.name)]
+    single_col_check_cache: Dict[str, Dict[Any, Any]] = {
+        col.name: {} for col in check_cols if not col_has_multi_checks.get(col.name)
+    }
+    col_monotone_gt_min: Dict[str, Optional[float]] = {}
+    col_is_monotone_gt: Dict[str, bool] = {}
+    for col in check_cols:
+        if col_has_multi_checks.get(col.name) or not col.is_numeric:
+            continue
+        root = col_roots[col.name]
+        all_ccs = root_all_ccs.get(root, [])
+        is_mono_gt = bool(all_ccs)
+        for cc in all_ccs:
+            expr = cc.get("expression")
+            if expr is None or expr.find((exp.In, exp.EQ, exp.NEQ, exp.LT, exp.LTE, exp.Between, exp.Like, exp.Not, exp.Sub, exp.Div, exp.Mod)):
+                is_mono_gt = False
+                break
+            if not expr.find((exp.GT, exp.GTE)):
+                is_mono_gt = False
+                break
+        if is_mono_gt:
+            col_is_monotone_gt[col.name] = True
+
+    col_force_null: Dict[str, bool] = {
+        col.name: (
+            _is_fk_to_omitted(col, table, omitted_tables, specs=specs, root=col_roots[col.name])
+            or _is_null_injected(table.name, col.name, null_injections)
+        )
+        for col in table.columns
+    }
+    col_resolved_vl: Dict[str, Optional[List[Any]]] = {
+        col.name: (
+            value_lists[col.name]
+            if col.name in value_lists
+            else value_lists.get(col_roots[col.name])
+        )
+        for col in table.columns
+    }
 
     for i in range(row_count):
         row: Dict[str, Any] = {}
         for col in table.columns:
-            root = equiv.find(col_key(alias, col.name))
-
-            # FK to omitted table → NULL
-            if _is_fk_to_omitted(col, table, omitted_tables, specs=specs, root=root):
-                row[col.name] = None
+            c_name = col.name
+            if col_force_null[c_name]:
+                row[c_name] = None
                 continue
 
-            # Null injection → NULL
-            if _is_null_injected(table.name, col.name, null_injections):
-                row[col.name] = None
-                continue
-
-            # Read from resolved value list
-            if col.name in value_lists:
-                vl = value_lists[col.name]
-                val = vl[i % len(vl)]
-            elif root in value_lists:
-                vl = value_lists[root]
+            vl = col_resolved_vl[c_name]
+            if vl is not None:
                 val = vl[i % len(vl)]
             else:
                 val = generate_unique_value_for_column(col)
 
             # Cross-column CHECK constraint repair with row context
-            if has_any_checks:
+            if col_has_checks.get(c_name):
+                root = col_roots[c_name]
                 disallowed = specs[root].disallowed if specs and root in specs else None
-                val = _apply_check_with_context(val, root, row, equiv, schema, table.name, disallowed=disallowed, specs=specs)
-            row[col.name] = val
+                sc_cache = single_col_check_cache.get(c_name)
+                h_val = tuple(val) if isinstance(val, list) else val
+                mono_min = col_monotone_gt_min.get(c_name)
+                if sc_cache is not None and not isinstance(h_val, dict) and h_val in sc_cache:
+                    val = sc_cache[h_val]
+                elif (
+                    mono_min is not None
+                    and isinstance(val, (int, float))
+                    and not isinstance(val, bool)
+                    and float(val) >= mono_min
+                    and (not disallowed or val not in disallowed)
+                ):
+                    pass
+                else:
+                    checked_val = _apply_check_with_context(
+                        val, root, row, equiv, schema, table.name,
+                        disallowed=disallowed, specs=specs,
+                        precomputed_equiv_targets=root_equiv_targets.get(root, []),
+                    )
+                    if sc_cache is not None and not isinstance(h_val, dict):
+                        sc_cache[h_val] = checked_val
+                    if (
+                        col_is_monotone_gt.get(c_name)
+                        and checked_val == val
+                        and isinstance(val, (int, float))
+                        and not isinstance(val, bool)
+                    ):
+                        f_v = float(val)
+                        col_monotone_gt_min[c_name] = f_v if mono_min is None else min(mono_min, f_v)
+                    val = checked_val
+            row[c_name] = val
 
         # Multi-pass repair for cross-column check constraints with forward/backward dependencies
-        if has_any_checks:
+        if has_multi_col_checks and multi_check_cols:
             for _ in range(3):
                 changed = False
-                for col in table.columns:
+                for col in multi_check_cols:
                     if _is_null_injected(table.name, col.name, null_injections):
                         continue
-                    root = equiv.find(col_key(alias, col.name))
+                    root = col_roots[col.name]
                     disallowed = specs[root].disallowed if specs and root in specs else None
-                    new_val = _apply_check_with_context(row[col.name], root, row, equiv, schema, table.name, disallowed=disallowed, specs=specs)
+                    new_val = _apply_check_with_context(
+                        row[col.name], root, row, equiv, schema, table.name,
+                        disallowed=disallowed, specs=specs,
+                        precomputed_equiv_targets=root_equiv_targets.get(root, []),
+                    )
                     if new_val != row[col.name]:
                         row[col.name] = new_val
                         changed = True
                 if not changed:
                     break
 
-        if not is_duplicate_row(row, rows, unique_cols, table=table):
+        if not dup_tracker.is_duplicate(row):
+            dup_tracker.record(row)
             rows.append(row)
 
     return rows

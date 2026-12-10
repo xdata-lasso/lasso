@@ -457,10 +457,13 @@ def _unwrap_identity_arith(node: exp.Expression | None) -> exp.Expression | None
 def _is_safe_wrapper(expr: exp.Expression) -> bool:
     if not expr: return False
     if isinstance(expr, exp.Column): return True
-    for unsafe in expr.find_all((exp.Count, exp.If, exp.Case, exp.Add, exp.Sub, exp.Mul, exp.Div, exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.In, exp.Between, exp.Like, exp.ILike, exp.Is)):
+    for unsafe in expr.find_all((exp.Count, exp.If, exp.Case, exp.Add, exp.Sub, exp.Mul, exp.Div, exp.DPipe, exp.Concat, exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.In, exp.Between, exp.Like, exp.ILike, exp.Is)):
         if isinstance(unsafe, (exp.Add, exp.Sub, exp.Mul, exp.Div)) and _unwrap_identity_arith(unsafe) is not None:
             continue
         return False
+    for anon in expr.find_all(exp.Anonymous):
+        if (anon.name or "").lower() == "concat":
+            return False
     return True
     
 def _is_negated_in_case_or_aggregate(comp: exp.Expression) -> bool:
@@ -764,6 +767,27 @@ def _extract_where_and_having(parsed: exp.Expression) -> tuple[list[dict], list[
                             if mapped is not None:
                                 c_node.set(side_attr, mapped.copy())
 
+            def get_literal_value(node):
+                if not node:
+                    return None
+                if isinstance(node, exp.Literal):
+                    return node.name
+                if not node.find((exp.Column, exp.Table, exp.Subquery, exp.Exists, exp.AggFunc, exp.Window)) and not isinstance(node, exp.Null):
+                    try:
+                        conn = sqlite3.connect(":memory:")
+                        cur = conn.cursor()
+                        res = cur.execute("SELECT " + node.sql(dialect="sqlite")).fetchone()
+                        if res and res[0] is not None:
+                            return str(res[0])
+                    except Exception:
+                        pass
+                if isinstance(node, (exp.Datetime, exp.Date, exp.Time, exp.Anonymous, exp.Cast, exp.TsOrDsToTimestamp, exp.Func)):
+                    if hasattr(node, "this") and isinstance(node.this, exp.Literal):
+                        return node.this.name
+                    if hasattr(node, "expressions") and node.expressions and isinstance(node.expressions[0], exp.Literal):
+                        return node.expressions[0].name
+                return None
+
             for comp in clause_to_scan.find_all((exp.EQ, exp.NEQ, exp.GT, exp.GTE, exp.LT, exp.LTE, exp.Is, exp.Between, exp.In, exp.Like, exp.ILike)):
                 arith_anc = comp.find_ancestor((exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod))
                 if (
@@ -786,11 +810,12 @@ def _extract_where_and_having(parsed: exp.Expression) -> tuple[list[dict], list[
                             len_extra = _extract_length_meta(comp.this)
                             low_op = "BetweenUpper" if is_negated else "BetweenLower"
                             high_op = "BetweenLower" if is_negated else "BetweenUpper"
-                            if isinstance(comp.args.get("low"), exp.Literal):
+                            low_val = get_literal_value(comp.args.get("low"))
+                            if low_val is not None:
                                 where_literals.append({
                                     "table": col.table,
                                     "column": col.name,
-                                    "value": comp.args["low"].name,
+                                    "value": low_val,
                                     "operator": low_op,
                                     "is_subquery": is_subq,
                                     "scope_tables": scope_tables,
@@ -798,11 +823,12 @@ def _extract_where_and_having(parsed: exp.Expression) -> tuple[list[dict], list[
                                     **temp_extra,
                                     **len_extra,
                                 })
-                            if isinstance(comp.args.get("high"), exp.Literal):
+                            high_val = get_literal_value(comp.args.get("high"))
+                            if high_val is not None:
                                 where_literals.append({
                                     "table": col.table,
                                     "column": col.name,
-                                    "value": comp.args["high"].name,
+                                    "value": high_val,
                                     "operator": high_op,
                                     "is_subquery": is_subq,
                                     "scope_tables": scope_tables,
@@ -898,27 +924,6 @@ def _extract_where_and_having(parsed: exp.Expression) -> tuple[list[dict], list[
                     elif hasattr(comp, "left") and hasattr(comp, "right") and comp.left and comp.right:
                         left_col = comp.left if isinstance(comp.left, exp.Column) else comp.left.find(exp.Column)
                         right_col = comp.right if isinstance(comp.right, exp.Column) else comp.right.find(exp.Column)
-                        
-                        def get_literal_value(node):
-                            if not node:
-                                return None
-                            if isinstance(node, exp.Literal):
-                                return node.name
-                            if not node.find(exp.Column):
-                                try:
-                                    conn = sqlite3.connect(":memory:")
-                                    cur = conn.cursor()
-                                    res = cur.execute("SELECT " + node.sql(dialect="sqlite")).fetchone()
-                                    if res and res[0] is not None:
-                                        return str(res[0])
-                                except Exception:
-                                    pass
-                            if isinstance(node, (exp.Datetime, exp.Date, exp.Time, exp.Anonymous, exp.Cast, exp.TsOrDsToTimestamp, exp.Func)):
-                                if hasattr(node, "this") and isinstance(node.this, exp.Literal):
-                                    return node.this.name
-                                if hasattr(node, "expressions") and node.expressions and isinstance(node.expressions[0], exp.Literal):
-                                    return node.expressions[0].name
-                            return None
 
                         val_right = get_literal_value(comp.right)
                         val_left = get_literal_value(comp.left)
@@ -1037,6 +1042,7 @@ def _normalize_scoped_aliases(parsed: exp.Expression) -> None:
     ]
 
     alias_total_counts: dict[str, int] = {}
+    cte_alias_counts: dict[str, int] = {}
     table_name_counts: dict[str, int] = {}
     used_aliases: set[str] = set()
 
@@ -1044,6 +1050,8 @@ def _normalize_scoped_aliases(parsed: exp.Expression) -> None:
         if sq.alias:
             a_up = sq.alias.upper()
             used_aliases.add(a_up)
+            if isinstance(sq, exp.CTE):
+                cte_alias_counts[a_up] = cte_alias_counts.get(a_up, 0) + 1
     for sq in derived_subqueries:
         if sq.alias:
             a_up = sq.alias.upper()
@@ -1057,11 +1065,12 @@ def _normalize_scoped_aliases(parsed: exp.Expression) -> None:
         used_aliases.add(eff_up)
         alias_total_counts[eff_up] = alias_total_counts.get(eff_up, 0) + 1
 
-    needs_normalization = False
-    for sq in derived_subqueries:
-        if not sq.alias or alias_total_counts.get(sq.alias.upper(), 0) > 1:
-            needs_normalization = True
-            break
+    needs_normalization = any(cnt > 1 for cnt in cte_alias_counts.values())
+    if not needs_normalization:
+        for sq in derived_subqueries:
+            if not sq.alias or alias_total_counts.get(sq.alias.upper(), 0) > 1:
+                needs_normalization = True
+                break
 
     if not needs_normalization:
         by_eff: dict[str, list[exp.Table]] = {}
@@ -1106,16 +1115,52 @@ def _normalize_scoped_aliases(parsed: exp.Expression) -> None:
                 return cand
 
     seen_base_table_aliases: dict[str, list[exp.Table]] = {}
+    seen_cte_aliases: set[str] = set()
+    visited_selects: set[int] = set()
 
-    def _visit_select(select_node: exp.Select, inherited_env: dict[str, str]) -> None:
+    def _visit_select(
+        select_node: exp.Select,
+        inherited_env: dict[str, str],
+        inherited_cte_env: dict[str, str] | None = None,
+    ) -> None:
+        visited_selects.add(id(select_node))
         local_env = dict(inherited_env)
+        cte_env = dict(inherited_cte_env or {})
+
+        with_node = select_node.args.get("with_")
+        if with_node:
+            for cte in with_node.expressions or []:
+                orig_cte_name = cte.alias
+                if orig_cte_name:
+                    orig_cte_upper = orig_cte_name.upper()
+                    if orig_cte_upper in seen_cte_aliases:
+                        new_cte_name = _fresh_alias(orig_cte_name)
+                        cte.set("alias", exp.TableAlias(this=exp.Identifier(this=new_cte_name)))
+                        seen_cte_aliases.add(new_cte_name.upper())
+                        cte_env[orig_cte_upper] = new_cte_name
+                        local_env[orig_cte_upper] = new_cte_name
+                    else:
+                        seen_cte_aliases.add(orig_cte_upper)
+                        cte_env[orig_cte_upper] = orig_cte_name
+                        local_env[orig_cte_upper] = orig_cte_name
+                for cte_sel in cte.find_all(exp.Select):
+                    if cte_sel.find_ancestor(exp.Select) is select_node and id(cte_sel) not in visited_selects:
+                        _visit_select(cte_sel, local_env, cte_env)
+
         sources = _get_immediate_sources(select_node)
 
         for src in sources:
             if isinstance(src, exp.Table):
-                t_name = src.name or ""
-                if t_name.upper() in ("DUAL", ""):
+                orig_t_name = src.name or ""
+                if orig_t_name.upper() in ("DUAL", ""):
                     continue
+                t_name = orig_t_name
+                if orig_t_name.upper() in cte_env:
+                    mapped_cte = cte_env[orig_t_name.upper()]
+                    if mapped_cte != orig_t_name:
+                        src.set("this", exp.Identifier(this=mapped_cte))
+                        t_name = mapped_cte
+                has_explicit_alias = bool(src.alias)
                 orig_ref = src.alias or t_name
                 orig_upper = orig_ref.upper()
                 collides = False
@@ -1136,9 +1181,13 @@ def _normalize_scoped_aliases(parsed: exp.Expression) -> None:
                     new_alias = _fresh_alias(orig_ref)
                     src.set("alias", exp.TableAlias(this=exp.Identifier(this=new_alias)))
                     local_env[orig_upper] = new_alias
+                    if not has_explicit_alias:
+                        local_env[orig_t_name.upper()] = new_alias
                     seen_base_table_aliases.setdefault(new_alias.upper(), []).append(src)
                 else:
                     local_env[orig_upper] = orig_ref
+                    if not has_explicit_alias:
+                        local_env[orig_t_name.upper()] = orig_ref
                     seen_base_table_aliases.setdefault(orig_upper, []).append(src)
 
             elif isinstance(src, exp.Subquery):
@@ -1199,15 +1248,40 @@ def _normalize_scoped_aliases(parsed: exp.Expression) -> None:
                         col.set("table", exp.Identifier(this=eff_alias))
 
         for child_sel in select_node.find_all(exp.Select):
-            if child_sel is not select_node and child_sel.find_ancestor(exp.Select) is select_node:
-                _visit_select(child_sel, local_env)
+            if (
+                child_sel is not select_node
+                and child_sel.find_ancestor(exp.Select) is select_node
+                and id(child_sel) not in visited_selects
+            ):
+                _visit_select(child_sel, local_env, cte_env)
 
     if isinstance(parsed, exp.Select):
-        _visit_select(parsed, {})
+        _visit_select(parsed, {}, {})
     else:
+        root_env: dict[str, str] = {}
+        root_cte_env: dict[str, str] = {}
+        top_with = parsed.args.get("with_")
+        if top_with:
+            for cte in top_with.expressions or []:
+                orig_cte_name = cte.alias
+                if orig_cte_name:
+                    orig_cte_upper = orig_cte_name.upper()
+                    if orig_cte_upper in seen_cte_aliases:
+                        new_cte_name = _fresh_alias(orig_cte_name)
+                        cte.set("alias", exp.TableAlias(this=exp.Identifier(this=new_cte_name)))
+                        seen_cte_aliases.add(new_cte_name.upper())
+                        root_cte_env[orig_cte_upper] = new_cte_name
+                        root_env[orig_cte_upper] = new_cte_name
+                    else:
+                        seen_cte_aliases.add(orig_cte_upper)
+                        root_cte_env[orig_cte_upper] = orig_cte_name
+                        root_env[orig_cte_upper] = orig_cte_name
+                for cte_sel in cte.find_all(exp.Select):
+                    if cte_sel.find_ancestor(exp.Select) is None and id(cte_sel) not in visited_selects:
+                        _visit_select(cte_sel, root_env, root_cte_env)
         for top_sel in parsed.find_all(exp.Select):
-            if top_sel.find_ancestor(exp.Select) is None:
-                _visit_select(top_sel, {})
+            if top_sel.find_ancestor(exp.Select) is None and id(top_sel) not in visited_selects:
+                _visit_select(top_sel, root_env, root_cte_env)
 
 
 def _trace_col(expr: exp.Expression, inner_aliases: dict[str, str]) -> tuple:
@@ -1220,7 +1294,98 @@ def _trace_col(expr: exp.Expression, inner_aliases: dict[str, str]) -> tuple:
         return base_table, name
     if isinstance(expr, (exp.Alias, exp.Cast, exp.TryCast, exp.Paren)):
         return _trace_col(expr.this, inner_aliases)
+    if isinstance(expr, exp.Case):
+        branch_exprs = [w.args.get("true") for w in (expr.args.get("ifs") or [])]
+        if expr.args.get("default") is not None:
+            branch_exprs.append(expr.args.get("default"))
+        non_null_branches = [b for b in branch_exprs if b is not None and not isinstance(b, exp.Null)]
+        if len(non_null_branches) == 1:
+            return _trace_col(non_null_branches[0], inner_aliases)
     return None, None
+
+def _get_select_branches(node: exp.Expression | None) -> list[exp.Select]:
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.Select):
+        return [node]
+    if isinstance(node, (exp.Union, exp.Intersect, exp.Except)):
+        left_b = _get_select_branches(node.this) if node.this else []
+        right_b = _get_select_branches(node.expression) if node.expression else []
+        return left_b + right_b
+    return []
+
+
+def _is_idempotent_mean_agg(unwrapped_core: exp.Expression | None, agg_node: exp.AggFunc | None) -> bool:
+    """
+    Check if `unwrapped_core` is an idempotent mean aggregate over a single column:
+      - Arithmetic mean: `AVG(col)` (or window `AVG(col)`), optionally wrapped in
+        identity arithmetic / casts / parentheses.
+      - Geometric mean: `EXP(AVG(LN(col)))` (or `EXP(AVG(LOG(col)))`).
+
+    By the idempotence and monotonicity of arithmetic and geometric means,
+    if every tuple value x_i of column X satisfies x_i > L (or >= L, < U, <= U, = c),
+    then AVG(X) and EXP(AVG(LN(X))) also satisfy that bound.
+    """
+    if unwrapped_core is None or agg_node is None:
+        return False
+    curr = unwrapped_core
+    while curr is not None:
+        if isinstance(curr, (exp.Cast, exp.TryCast, exp.Paren)):
+            curr = curr.this
+            continue
+        id_unwrapped = _unwrap_identity_arith(curr)
+        if id_unwrapped is not None:
+            curr = id_unwrapped
+            continue
+        break
+    if isinstance(curr, exp.Avg) or (isinstance(curr, exp.Window) and isinstance(curr.this, exp.Avg)):
+        avg_arg = curr.this.this if isinstance(curr, exp.Window) else curr.this
+        return bool(avg_arg is not None and len(list(avg_arg.find_all(exp.Column))) == 1 and _is_safe_wrapper(avg_arg))
+    is_exp = isinstance(curr, exp.Exp) or (
+        isinstance(curr, exp.Anonymous) and (curr.name or "").lower() == "exp"
+    )
+    if is_exp:
+        exp_arg = (
+            curr.this
+            if isinstance(curr, exp.Exp)
+            else (curr.expressions[0] if getattr(curr, "expressions", None) else None)
+        )
+        while exp_arg is not None:
+            if isinstance(exp_arg, (exp.Cast, exp.TryCast, exp.Paren)):
+                exp_arg = exp_arg.this
+                continue
+            id_unwrapped = _unwrap_identity_arith(exp_arg)
+            if id_unwrapped is not None:
+                exp_arg = id_unwrapped
+                continue
+            break
+        if isinstance(exp_arg, exp.Avg) or (isinstance(exp_arg, exp.Window) and isinstance(exp_arg.this, exp.Avg)):
+            avg_arg = exp_arg.this.this if isinstance(exp_arg, exp.Window) else exp_arg.this
+            while avg_arg is not None:
+                if isinstance(avg_arg, (exp.Cast, exp.TryCast, exp.Paren)):
+                    avg_arg = avg_arg.this
+                    continue
+                id_unwrapped = _unwrap_identity_arith(avg_arg)
+                if id_unwrapped is not None:
+                    avg_arg = id_unwrapped
+                    continue
+                break
+            is_ln = isinstance(avg_arg, (exp.Ln, exp.Log)) or (
+                isinstance(avg_arg, exp.Anonymous) and (avg_arg.name or "").lower() in ("ln", "log")
+            )
+            if is_ln:
+                ln_arg = (
+                    avg_arg.this
+                    if isinstance(avg_arg, (exp.Ln, exp.Log))
+                    else (avg_arg.expressions[0] if getattr(avg_arg, "expressions", None) else None)
+                )
+                return bool(
+                    ln_arg is not None
+                    and len(list(ln_arg.find_all(exp.Column))) == 1
+                    and _is_safe_wrapper(ln_arg)
+                )
+    return False
+
 
 def _resolve_aliases(parsed: exp.Expression, joins: list[dict], selects: list[dict], 
                      where_joins: list[dict], where_literals: list[dict], 
@@ -1232,50 +1397,120 @@ def _resolve_aliases(parsed: exp.Expression, joins: list[dict], selects: list[di
     for subq in parsed.find_all((exp.Subquery, exp.CTE)):
         outer_alias = subq.alias
         if not outer_alias: continue
+        outer_aliases = [outer_alias]
+        if isinstance(subq, exp.CTE):
+            for t_ref in parsed.find_all(exp.Table):
+                if (t_ref.name or "").upper() == outer_alias.upper() and t_ref.alias:
+                    if t_ref.alias not in outer_aliases:
+                        outer_aliases.append(t_ref.alias)
         
-        inner_aliases = {}
-        for table in subq.find_all(exp.Table):
-            inner_aliases[table.alias or table.name] = table.alias or table.name
-            
         select_node = subq.this
-        if hasattr(select_node, "expressions"):
-            for expr in select_node.expressions:
+        branches = _get_select_branches(select_node)
+        if not branches and hasattr(select_node, "expressions") and select_node.expressions:
+            branches = [select_node]
+
+        if not branches:
+            continue
+
+        head_expressions = branches[0].expressions if hasattr(branches[0], "expressions") else []
+        for idx, head_expr in enumerate(head_expressions):
+            out_col_alias = head_expr.alias
+            out_col_name = out_col_alias or (head_expr.name if isinstance(head_expr, exp.Column) else None)
+
+            for b_sel in branches:
+                if not hasattr(b_sel, "expressions") or idx >= len(b_sel.expressions):
+                    continue
+                expr = b_sel.expressions[idx]
+                inner_aliases = {}
+                if isinstance(b_sel, exp.Select):
+                    for s in _get_immediate_sources(b_sel):
+                        if isinstance(s, (exp.Table, exp.Subquery)) and (s.alias or s.name):
+                            inner_aliases[s.alias or s.name] = s.alias or s.name
+                if not inner_aliases:
+                    for table in b_sel.find_all(exp.Table):
+                        inner_aliases[table.alias or table.name] = table.alias or table.name
+
                 if isinstance(expr, exp.Star) or (isinstance(expr, exp.Column) and isinstance(expr.this, exp.Star)):
                     star_t = expr.table if isinstance(expr, exp.Column) else None
+                    resolved_star_t = None
                     if star_t and star_t in inner_aliases:
-                        star_subqueries[outer_alias] = inner_aliases[star_t]
+                        resolved_star_t = inner_aliases[star_t]
                     elif len(inner_aliases) == 1:
-                        star_subqueries[outer_alias] = list(inner_aliases.values())[0]
-                    elif isinstance(select_node, exp.Select):
-                        imm_sources = _get_immediate_sources(select_node)
+                        resolved_star_t = list(inner_aliases.values())[0]
+                    elif isinstance(b_sel, exp.Select):
+                        imm_sources = _get_immediate_sources(b_sel)
                         if len(imm_sources) == 1:
                             only_s = imm_sources[0]
                             if isinstance(only_s, (exp.Subquery, exp.Table)) and (only_s.alias or only_s.name):
-                                star_subqueries[outer_alias] = only_s.alias or only_s.name
+                                resolved_star_t = only_s.alias or only_s.name
+                    if resolved_star_t:
+                        for oa in outer_aliases:
+                            star_subqueries[oa] = resolved_star_t
+                        break
                     continue
-                col_alias = expr.alias
+
+                col_alias = out_col_name or expr.alias
                 unwrapped = expr.this if isinstance(expr, exp.Alias) else expr
                 win_node = unwrapped if isinstance(unwrapped, exp.Window) else (unwrapped.find(exp.Window) if hasattr(unwrapped, "find") else None)
                 if win_node and col_alias:
                     fn = win_node.this
                     fn_name = (fn.name if isinstance(fn, exp.Anonymous) else (fn.key if fn else "")).upper()
                     if isinstance(fn, (exp.RowNumber, exp.Rank, exp.DenseRank)) or fn_name in ("RANK", "DENSE_RANK", "ROW_NUMBER"):
-                        window_rank_aliases.add(f"{outer_alias}.{col_alias}")
-                        continue
+                        for oa in outer_aliases:
+                            window_rank_aliases.add(f"{oa}.{col_alias}")
+                        break
                 base_t, base_c = _trace_col(expr, inner_aliases)
-                if base_t and base_c:
-                    alias_mapping[f"{outer_alias}.{col_alias or base_c}"] = (base_t, base_c)
-                    alias_mapping[f"{outer_alias.upper()}.{(col_alias or base_c).upper()}"] = (base_t, base_c)
+                if not base_t and base_c and isinstance(b_sel, exp.Select):
+                    for c_node in b_sel.find_all(exp.Column):
+                        if (
+                            c_node.find_ancestor(exp.Select) is b_sel
+                            and c_node.table
+                            and (c_node.name or "").upper() == base_c.upper()
+                        ):
+                            base_t = inner_aliases.get(c_node.table, c_node.table)
+                            break
+                if base_t is not None and base_c:
+                    target_col_name = col_alias or base_c
+                    for oa in outer_aliases:
+                        alias_mapping[f"{oa}.{target_col_name}"] = (base_t, base_c)
+                        alias_mapping[f"{oa.upper()}.{target_col_name.upper()}"] = (base_t, base_c)
+                    break
                 else:
                     agg_node = unwrapped if isinstance(unwrapped, exp.AggFunc) else (unwrapped.find(exp.AggFunc) if hasattr(unwrapped, "find") else None)
                     if agg_node and col_alias:
                         agg_col = agg_node.find(exp.Column)
                         agg_t = (agg_col.table if agg_col else None) or (list(inner_aliases.values())[0] if inner_aliases else None)
-                        agg_mapping[f"{outer_alias}.{col_alias}"] = {
-                            "agg_func": agg_node.key.upper(),
-                            "table": agg_t,
-                            "column": agg_col.name if agg_col else None,
-                        }
+                        agg_fn_name = agg_node.key.upper()
+                        for oa in outer_aliases:
+                            agg_mapping[f"{oa}.{col_alias}"] = {
+                                "agg_func": agg_fn_name,
+                                "table": agg_t,
+                                "column": agg_col.name if agg_col else None,
+                            }
+                        unwrapped_core = unwrapped
+                        while isinstance(unwrapped_core, (exp.Cast, exp.TryCast, exp.Paren)):
+                            unwrapped_core = unwrapped_core.this
+                        if (
+                            (
+                                isinstance(unwrapped_core, (exp.Min, exp.Max))
+                                or (
+                                    isinstance(unwrapped_core, exp.Window)
+                                    and isinstance(unwrapped_core.this, (exp.Min, exp.Max, exp.Sum, exp.Avg))
+                                )
+                                or _is_idempotent_mean_agg(unwrapped_core, agg_node)
+                            )
+                            and agg_col
+                            and agg_t
+                            and agg_col.name
+                            and (
+                                _is_safe_wrapper(agg_node.this)
+                                or _is_idempotent_mean_agg(unwrapped_core, agg_node)
+                            )
+                        ):
+                            for oa in outer_aliases:
+                                alias_mapping[f"{oa}.{col_alias}"] = (agg_t, agg_col.name)
+                                alias_mapping[f"{oa.upper()}.{col_alias.upper()}"] = (agg_t, agg_col.name)
+                        break
 
     star_subqueries_upper = {k.upper(): v for k, v in star_subqueries.items()}
 
@@ -1299,6 +1534,10 @@ def _resolve_aliases(parsed: exp.Expression, joins: list[dict], selects: list[di
             else:
                 break
         return curr_t, curr_c
+
+    for info in agg_mapping.values():
+        if info.get("table") and info.get("column"):
+            info["table"], info["column"] = resolve_alias(info["table"], info["column"])
 
     for j in joins:
         remaining_on_pairs = []
@@ -1333,7 +1572,7 @@ def _resolve_aliases(parsed: exp.Expression, joins: list[dict], selects: list[di
     for wj in where_joins:
         l_key = f"{wj['left']['table']}.{wj['left']['column']}"
         r_key = f"{wj['right']['table']}.{wj['right']['column']}"
-        if r_key in agg_mapping:
+        if r_key in agg_mapping and agg_mapping[r_key]["agg_func"] not in ("MIN", "MAX"):
             info = agg_mapping[r_key]
             l_t, l_c = resolve_alias(wj['left']['table'], wj['left']['column'])
             agg_joins.append({
@@ -1341,7 +1580,7 @@ def _resolve_aliases(parsed: exp.Expression, joins: list[dict], selects: list[di
                 "agg_func": info["agg_func"],
                 "right_table": info["table"],
             })
-        elif l_key in agg_mapping:
+        elif l_key in agg_mapping and agg_mapping[l_key]["agg_func"] not in ("MIN", "MAX"):
             info = agg_mapping[l_key]
             r_t, r_c = resolve_alias(wj['right']['table'], wj['right']['column'])
             agg_joins.append({
@@ -1356,6 +1595,12 @@ def _resolve_aliases(parsed: exp.Expression, joins: list[dict], selects: list[di
     where_joins[:] = remaining_where_joins
 
     for wl in where_literals:
+        if not wl["table"] and wl.get("scope_tables"):
+            for st_a in wl["scope_tables"]:
+                cand_upper = f"{st_a.upper()}.{(wl['column'] or '').upper()}"
+                if cand_upper in alias_mapping or st_a.upper() in star_subqueries_upper:
+                    wl["table"] = st_a
+                    break
         wl["table"], wl["column"] = resolve_alias(wl["table"], wl["column"])
         
     for gb in group_by:

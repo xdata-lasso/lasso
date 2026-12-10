@@ -28,10 +28,10 @@ from dataset_generator.resolver import (
     prepare_table_value_lists,
     resolve_values,
 )
-from dataset_generator.row_assembly import is_duplicate_row, materialize_rows
+from dataset_generator.row_assembly import RowDuplicateTracker, is_duplicate_row, materialize_rows
 from dataset_generator.types import ColumnSpec, col_key
 from dataset_generator.uniqueness import deduplicate_dataset, ensure_dataset_uniqueness, merge_datasets
-from dataset_generator.utils import safe_max, safe_min
+from dataset_generator.utils import find_column_equivalence_roots, safe_max, safe_min
 from models import Schema
 
 
@@ -55,6 +55,106 @@ def memoize_dataset(func):
 # ════════════════════════════════════════════════════════════════
 # Main entry point
 # ════════════════════════════════════════════════════════════════
+
+def _flatten_concat_expr(node: Optional[exp.Expression]) -> Optional[List[exp.Expression]]:
+    curr = node
+    while isinstance(curr, (exp.Paren, exp.Cast, exp.TryCast)):
+        curr = curr.this
+    if curr is None:
+        return None
+    if isinstance(curr, exp.DPipe):
+        l_parts = _flatten_concat_expr(curr.left)
+        r_parts = _flatten_concat_expr(curr.right)
+        if l_parts is not None and r_parts is not None:
+            return l_parts + r_parts
+        return None
+    if isinstance(curr, exp.Concat) or (
+        isinstance(curr, exp.Anonymous) and (curr.name or "").lower() == "concat"
+    ):
+        out: List[exp.Expression] = []
+        for sub_e in curr.expressions or []:
+            sub_parts = _flatten_concat_expr(sub_e)
+            if sub_parts is None:
+                return None
+            out.extend(sub_parts)
+        return out if len(out) >= 2 else None
+    if isinstance(curr, (exp.Column, exp.Literal)):
+        return [curr]
+    return None
+
+
+def _extract_concat_equalities(
+    ast: Optional[exp.Expression],
+    equiv: Any,
+    alias_to_table: Dict[str, str],
+    specs: Dict[Tuple[str, str], ColumnSpec],
+) -> Dict[Tuple[str, str], List[Tuple[str, Any]]]:
+    concat_map: Dict[Tuple[str, str], List[Tuple[str, Any]]] = {}
+    if not ast:
+        return concat_map
+
+    for eq in ast.find_all(exp.EQ):
+        not_cnt = 0
+        curr_p = eq.parent
+        while curr_p:
+            if isinstance(curr_p, exp.Not):
+                not_cnt += 1
+            curr_p = curr_p.parent
+        if (not_cnt % 2 == 1) ^ bool(eq.args.get("negate")):
+            continue
+
+        l_node = eq.left
+        while isinstance(l_node, (exp.Paren, exp.Cast, exp.TryCast)):
+            l_node = l_node.this
+        r_node = eq.right
+        while isinstance(r_node, (exp.Paren, exp.Cast, exp.TryCast)):
+            r_node = r_node.this
+
+        target_col: Optional[exp.Column] = None
+        concat_node: Optional[exp.Expression] = None
+        if isinstance(l_node, exp.Column) and not isinstance(r_node, (exp.Column, exp.Literal)):
+            target_col, concat_node = l_node, r_node
+        elif isinstance(r_node, exp.Column) and not isinstance(l_node, (exp.Column, exp.Literal)):
+            target_col, concat_node = r_node, l_node
+        if target_col is None or concat_node is None:
+            continue
+
+        raw_parts = _flatten_concat_expr(concat_node)
+        if not raw_parts or len(raw_parts) < 2:
+            continue
+
+        target_roots = [
+            r for r in find_column_equivalence_roots(target_col, equiv, alias_to_table)
+            if r in specs and specs[r].column is not None
+        ]
+        if not target_roots:
+            continue
+        t_root = target_roots[0]
+
+        resolved_parts: List[Tuple[str, Any]] = []
+        valid_concat = True
+        has_col_part = False
+        for rp in raw_parts:
+            if isinstance(rp, exp.Literal):
+                resolved_parts.append(("lit", str(rp.name if rp.is_string else rp.this)))
+            elif isinstance(rp, exp.Column):
+                p_roots = [
+                    r for r in find_column_equivalence_roots(rp, equiv, alias_to_table)
+                    if r in specs and specs[r].column is not None
+                ]
+                if not p_roots or p_roots[0] == t_root:
+                    valid_concat = False
+                    break
+                resolved_parts.append(("root", p_roots[0]))
+                has_col_part = True
+            else:
+                valid_concat = False
+                break
+        if valid_concat and has_col_part:
+            concat_map[t_root] = resolved_parts
+
+    return concat_map
+
 
 def generate_base_dataset(
     schema: Schema, parsed_query: Dict[str, Any],
@@ -97,12 +197,19 @@ def generate_base_dataset(
         targets.sort(key=lambda t: order_map.get(schema.find_table(t[1]), 999))
 
     omitted_tables: Set[str] = set()
+    included_upper = {
+        alias_to_table[a].upper()
+        for a in alias_to_table
+        if not (omit_aliases and a in omit_aliases)
+    }
     if omit_aliases:
-        included = {alias_to_table[a].upper() for a in alias_to_table if a not in omit_aliases}
         for a in omit_aliases:
             t = alias_to_table.get(a)
-            if t and t.upper() not in included:
+            if t and t.upper() not in included_upper:
                 omitted_tables.add(t)
+    for t_name in schema.tables:
+        if t_name.upper() not in included_upper:
+            omitted_tables.add(t_name)
 
     # ── Phase 1: Collect constraints & cardinality ──
     specs, min_row_count = analyze_constraints_and_cardinality(
@@ -115,7 +222,13 @@ def generate_base_dataset(
     # value_lists is shared across tables so that equivalence classes
     # spanning multiple tables (via JOINs/FKs) get the same values.
     value_lists: Dict[Tuple[str, str], List[Any]] = {}
+    concat_map = _extract_concat_equalities(
+        parsed_query.get("ast"), equiv, alias_to_table, specs
+    )
     dataset: Dict[str, List[Dict[str, Any]]] = {t_name: [] for t_name in schema.tables}
+    dataset_trackers: Dict[str, RowDuplicateTracker] = {
+        t_name: RowDuplicateTracker(table=schema.tables[t_name]) for t_name in schema.tables
+    }
 
     for alias, table_name in targets:
         if omit_aliases and alias in omit_aliases:
@@ -142,7 +255,7 @@ def generate_base_dataset(
                         for c in cols:
                             c_t = (c.table or "").upper()
                             if c_t in alias_to_table:
-                                count_tables.add(alias_to_table[c_t])
+                                count_tables.add(alias_to_table[c_t].upper())
                             else:
                                 for _, t_n in targets:
                                     st = schema.find_table(t_n)
@@ -155,11 +268,24 @@ def generate_base_dataset(
                         sel_scope = count_node.find_ancestor(exp.Select) or ast
                         scope_table_names = set()
                         if isinstance(sel_scope, exp.Select):
-                            for t_node in sel_scope.find_all(exp.Table):
-                                if t_node.find_ancestor(exp.Select) is sel_scope:
-                                    st_name = schema.find_table(t_node.name)
-                                    if st_name:
-                                        scope_table_names.add(st_name.upper())
+                            visited_ctes = set()
+                            pending_t_names = [
+                                t_node.name
+                                for t_node in sel_scope.find_all(exp.Table)
+                                if t_node.find_ancestor(exp.Select) is sel_scope and t_node.name
+                            ]
+                            while pending_t_names:
+                                cur_t_name = pending_t_names.pop(0)
+                                st_name = schema.find_table(cur_t_name)
+                                if st_name:
+                                    scope_table_names.add(st_name.upper())
+                                elif cur_t_name.upper() not in visited_ctes:
+                                    visited_ctes.add(cur_t_name.upper())
+                                    for cte_node in ast.find_all(exp.CTE):
+                                        if (cte_node.alias or "").upper() == cur_t_name.upper():
+                                            for inner_t in cte_node.find_all(exp.Table):
+                                                if inner_t.name:
+                                                    pending_t_names.append(inner_t.name)
                         if not scope_table_names:
                             scope_table_names = {t_n.upper() for _, t_n in targets}
 
@@ -197,18 +323,42 @@ def generate_base_dataset(
                                                 continue
                                             c_tbl_obj = schema.tables[c_st]
                                             c_tbl_pks = [col for col in c_tbl_obj.columns if col.is_primary_key]
-                                            for c2 in c_tbl_obj.columns:
-                                                if equiv.find(col_key(c_tbl, c2.name)) == root:
-                                                    c_is_unique = c.is_unique or (c.is_primary_key and len(t_pk_cols) == 1)
-                                                    c2_is_unique = c2.is_unique or (c2.is_primary_key and len(c_tbl_pks) == 1)
-                                                    shared_roots.append((root, c_is_unique or c2_is_unique))
+                                            c_tbl_aliases = [ca for ca, ctn in targets if ctn.upper() == c_tbl.upper()] or [c_tbl]
+                                            for c_alias in c_tbl_aliases:
+                                                for c2 in c_tbl_obj.columns:
+                                                    if equiv.find(col_key(c_alias, c2.name)) == root:
+                                                        c_is_unique = c.is_unique or (c.is_primary_key and len(t_pk_cols) == 1)
+                                                        c2_is_unique = c2.is_unique or (c2.is_primary_key and len(c_tbl_pks) == 1)
+                                                        shared_roots.append((root, c_is_unique or c2_is_unique))
                                     if shared_roots and all(
-                                        (specs.get(r) and specs[r].is_group_key and not either_unique)
+                                        (
+                                            specs.get(r)
+                                            and specs[r].is_group_key
+                                            and not specs[r].is_asymmetric_group_key
+                                            and not either_unique
+                                        )
                                         for r, either_unique in shared_roots
                                     ):
                                         shares_only_repeated_group_key = True
                                 if not shares_only_repeated_group_key:
                                     count_tables.add(t_n.upper())
+                if count_tables:
+                    for agg_or_win in ast.find_all((exp.Sum, exp.Avg, exp.Min, exp.Max, exp.Window)):
+                        enc_sel = agg_or_win.find_ancestor(exp.Select)
+                        if enc_sel and any(
+                            cn.find_ancestor(exp.Select) is enc_sel
+                            for cn in enc_sel.find_all(exp.Count)
+                        ):
+                            continue
+                        for c in agg_or_win.find_all(exp.Column):
+                            c_t = (c.table or "").upper()
+                            if c_t in alias_to_table:
+                                count_tables.add(alias_to_table[c_t].upper())
+                            else:
+                                for _, t_n in targets:
+                                    st = schema.find_table(t_n)
+                                    if st and schema.find_column(st, c.name):
+                                        count_tables.add(t_n.upper())
             # Extend to tables joined to count_tables via equivalence classes,
             # excluding joins over non-unique group keys (which repeat a single group value
             # and would otherwise cause Cartesian N x N group inflation).
@@ -222,18 +372,110 @@ def generate_base_dataset(
                         root = equiv.find(col_key(t_alias, c.name))
                         spec = specs.get(root)
                         c_is_unique = c.is_unique or (c.is_primary_key and len(t_pk_cols) == 1)
-                        if spec and spec.is_group_key and not c_is_unique:
+                        if (
+                            spec
+                            and not c_is_unique
+                            and (
+                                (spec.is_group_key and not spec.is_asymmetric_group_key)
+                                or (not spec.must_be_unique and len(spec.required) == 1 and spec.lower is None and spec.upper is None)
+                            )
+                        ):
                             continue
                         for c_tbl in count_tables:
                             c_st = schema.find_table(c_tbl)
                             if c_st:
-                                for c2 in schema.tables[c_st].columns:
-                                    if equiv.find(col_key(c_tbl, c2.name)) == root:
-                                        extended_tables.add(t_n.upper())
+                                c_tbl_aliases = [ca for ca, ctn in targets if ctn.upper() == c_tbl.upper()] or [c_tbl]
+                                for c_alias in c_tbl_aliases:
+                                    for c2 in schema.tables[c_st].columns:
+                                        if equiv.find(col_key(c_alias, c2.name)) == root:
+                                            extended_tables.add(t_n.upper())
 
             # If this table is not related to any COUNT expression, 1 row suffices
             if count_tables and table_name.upper() not in extended_tables:
                 table_row_count = 1
+
+        if table_row_count >= 200:
+            has_group_or_distinct = bool(
+                parsed_query
+                and (
+                    parsed_query.get("group_by")
+                    or parsed_query.get("has_group_by")
+                    or parsed_query.get("has_distinct")
+                )
+            )
+            pk_cols = [c for c in table.columns if c.is_primary_key]
+            if (
+                not has_group_or_distinct
+                and len(pk_cols) == 1
+                and len([a for a, tn in targets if tn.upper() == table_key.upper()]) == 1
+            ):
+                pk_col = pk_cols[0]
+                pk_root = equiv.find(col_key(alias, pk_col.name))
+                own_fk_cols = {fk.column_name.upper() for fk in table.foreign_keys}
+                table_roots = {
+                    equiv.find(col_key(alias, tc.name))
+                    for tc in table.columns
+                    if tc.name.upper() not in own_fk_cols
+                }
+                has_range_or_multi = any(
+                    specs.get(r) and (len(specs[r].required) > 1 or specs[r].lower is not None or specs[r].upper is not None)
+                    for r in table_roots
+                )
+                if not has_range_or_multi:
+                    has_repeating_child_fk = False
+                    shares_other = False
+                    for other_a, other_tn in targets:
+                        if other_a == alias:
+                            continue
+                        other_st = schema.find_table(other_tn)
+                        if not other_st:
+                            continue
+                        other_tbl = schema.tables[other_st]
+                        other_pks = [c for c in other_tbl.columns if c.is_primary_key]
+                        other_fk_names = {fk.column_name.upper() for fk in other_tbl.foreign_keys}
+                        all_fk_uc_last_cols = {
+                            uc[-1].upper()
+                            for uc in getattr(other_tbl, "unique_constraints", [])
+                            if len(uc) > 1 and all(u.upper() in other_fk_names for u in uc)
+                        }
+                        for oc in other_tbl.columns:
+                            oroot = equiv.find(col_key(other_a, oc.name))
+                            if oroot == pk_root:
+                                is_child_fk = any(
+                                    fk.column_name.upper() == oc.name.upper()
+                                    and fk.reference_table.upper() == table_key.upper()
+                                    for fk in other_tbl.foreign_keys
+                                )
+                                if (
+                                    is_child_fk
+                                    and len(other_pks) <= 1
+                                    and not oc.is_unique
+                                    and not oc.is_primary_key
+                                    and oc.name.upper() not in all_fk_uc_last_cols
+                                ):
+                                    has_repeating_child_fk = True
+                                else:
+                                    shares_other = True
+                            elif oroot in table_roots:
+                                shares_other = True
+                    if has_repeating_child_fk and not shares_other:
+                        table_row_count = 1
+            elif len(pk_cols) == 1:
+                pk_root = equiv.find(col_key(alias, pk_cols[0].name))
+                pk_spec = specs.get(pk_root)
+                if (
+                    pk_spec is not None
+                    and pk_spec.reagg_group_size > 1
+                    and table_row_count > pk_spec.reagg_group_size
+                    and any(
+                        fk.reference_table.upper() == table_key.upper()
+                        for _, tn in targets
+                        for st in [schema.find_table(tn)]
+                        if st
+                        for fk in schema.tables[st].foreign_keys
+                    )
+                ):
+                    table_row_count = max(2, table_row_count // pk_spec.reagg_group_size)
 
         # If any column has multiple required values (e.g. IN (1,2,3)),
         # we need at least that many rows to include all of them.
@@ -304,13 +546,34 @@ def generate_base_dataset(
                 current = value_lists[root]
                 initial_len = len(current)
                 spec = specs.get(root)
+                current_set = {
+                    (tuple(v) if isinstance(v, list) else v) for v in current
+                }
                 while len(current) < table_row_count:
                     if spec and (spec.must_be_unique or (spec.column and (spec.column.is_primary_key or spec.column.is_unique)) or not spec.is_group_key):
                         # Non-group columns (or PK/UNIQUE columns) get distinct extension values
-                        current.append(generate_distinct(spec, current, col_idx=col_idx))
+                        nxt_v = generate_distinct(spec, current, col_idx=col_idx, existing_set=current_set)
+                        current.append(nxt_v)
+                        current_set.add(tuple(nxt_v) if isinstance(nxt_v, list) else nxt_v)
                     else:
                         # Group-key columns cycle through existing values
                         current.append(current[len(current) % initial_len])
+
+            if root in concat_map:
+                for p_kind, p_val in concat_map[root]:
+                    if p_kind == "root" and p_val not in value_lists and p_val in specs:
+                        value_lists[p_val] = resolve_values(specs[p_val], table_row_count, col_idx=col_idx)
+                synth_vals = []
+                for row_i in range(table_row_count):
+                    s_parts = []
+                    for p_kind, p_val in concat_map[root]:
+                        if p_kind == "lit":
+                            s_parts.append(str(p_val))
+                        else:
+                            p_list = value_lists.get(p_val, [])
+                            s_parts.append(str(p_list[row_i % len(p_list)]) if p_list else "")
+                    synth_vals.append("".join(s_parts))
+                value_lists[root] = synth_vals
 
         # ── Build table-specific value lists ──
         table_value_lists = prepare_table_value_lists(
@@ -326,9 +589,10 @@ def generate_base_dataset(
 
         # Merge into dataset, deduplicating against rows already present
         # (from a previous alias of the same table, or a prior generation pass)
-        unique_cols = [c.name for c in table.columns if c.is_primary_key or c.is_unique]
+        table_tracker = dataset_trackers[table_key]
         for row in rows:
-            if not is_duplicate_row(row, dataset[table_key], unique_cols, table=table):
+            if not table_tracker.is_duplicate(row):
+                table_tracker.record(row)
                 dataset[table_key].append(row)
 
     # ── Phase 4: Augment ──

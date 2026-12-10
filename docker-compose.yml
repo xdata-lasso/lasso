@@ -1,37 +1,32 @@
-version: '3.8'
+version: "3.8"
 
 services:
-  postgres:
-    image: postgres:15
-    environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: postgres
+  lasso-demo:
+    build: .
+    container_name: lasso-demo
+    restart: unless-stopped
     ports:
-      - "54320:5432"
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-
-  mysql:
-    image: mysql:8.0
-    command: --lower_case_table_names=1
+      - "5000:5000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
-      MYSQL_ROOT_PASSWORD: test
-    ports:
-      - "33061:3306"
-    volumes:
-      - mysql_data:/var/lib/mysql
+      # The only required external parameter: your Gemini/Google API key.
+      # Obtain one at https://aistudio.google.com/app/apikey
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
+      # Point these at the PostgreSQL benchmark server. The app image does not
+      # include a database service; host.docker.internal reaches a DB on the host.
+      - EFFI_PG_HOST=${EFFI_PG_HOST:-host.docker.internal}
+      - EFFI_PG_PORT=${EFFI_PG_PORT:-7001}
+      - EFFI_PG_USER=${EFFI_PG_USER:-root}
+      - EFFI_PG_PASSWORD=${EFFI_PG_PASSWORD:-123456}
+      - PORT=5000
+    # Optional: mount a persistent cache for LASSO-Opt / LLM responses
+    # volumes:
+    #   - ./experiments:/app/experiments
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-
-volumes:
-  postgres_data:
-  mysql_data:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/api/config')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s

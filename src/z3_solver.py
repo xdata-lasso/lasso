@@ -108,8 +108,7 @@ def solve_query_constraints(schema, parsed_query, alias_to_table):
             if col_name_upper in select_alias_map and key not in var_map:
                 return translate(select_alias_map[col_name_upper])
             if key not in var_map:
-                # Default to Real if unknown
-                var_map[key] = z3.Real(f"{key[0]}_{key[1]}")
+                return None
             return var_map[key]
             
         if isinstance(node, exp.Literal):

@@ -70,16 +70,23 @@ def ensure_dataset_uniqueness(
         seen_unique_per_col: Dict[str, set] = {c.name: set() for c in standalone_unique_cols}
         seen_uc_tuples: Dict[Tuple[str, ...], Set[Tuple[Any, ...]]] = {tuple(uc): set() for uc in composite_unique_constraints}
         new_rows: List[Dict[str, Any]] = []
+        null_str_check_col_names = [
+            col.name for col in table.columns
+            if col.is_numeric or col.is_primary_key or getattr(col, "explicit_not_null", False)
+        ]
+        single_int_pk_col = (
+            pk_cols[0]
+            if (len(pk_cols) == 1 and "int" in (pk_cols[0].data_type or "").lower())
+            else None
+        )
 
         for row in rows:
-            row_copy = copy.deepcopy(row)
+            row_copy = dict(row)
 
             # 0. Enforce NOT NULL and single-column PK non-null / integer-rowid type invariants
-            for col in table.columns:
-                if row_copy.get(col.name) == "NULL" and (
-                    col.is_numeric or col.is_primary_key or getattr(col, "explicit_not_null", False)
-                ):
-                    row_copy[col.name] = None
+            for col_name in null_str_check_col_names:
+                if row_copy.get(col_name) == "NULL":
+                    row_copy[col_name] = None
 
             for col in not_null_cols:
                 if row_copy.get(col.name) is None:
@@ -87,17 +94,18 @@ def ensure_dataset_uniqueness(
                     cand = solve_check_constraint_value(schema, t_name, col.name, col, cand, row_context=row_copy)
                     row_copy[col.name] = cand
 
-            if len(pk_cols) == 1 and "int" in (pk_cols[0].data_type or "").lower():
-                pk_c = pk_cols[0]
+            if single_int_pk_col is not None:
+                pk_c = single_int_pk_col
                 pk_v = row_copy.get(pk_c.name)
-                if isinstance(pk_v, float):
-                    row_copy[pk_c.name] = int(round(pk_v))
-                elif not isinstance(pk_v, int):
-                    try:
-                        row_copy[pk_c.name] = int(float(str(pk_v)))
-                    except (ValueError, TypeError):
-                        cand = generate_unique_value_for_column(pk_c)
-                        row_copy[pk_c.name] = int(cand) if isinstance(cand, (int, float)) else 1
+                if not isinstance(pk_v, int) or isinstance(pk_v, bool):
+                    if isinstance(pk_v, float):
+                        row_copy[pk_c.name] = int(round(pk_v))
+                    else:
+                        try:
+                            row_copy[pk_c.name] = int(float(str(pk_v)))
+                        except (ValueError, TypeError):
+                            cand = generate_unique_value_for_column(pk_c)
+                            row_copy[pk_c.name] = int(cand) if isinstance(cand, (int, float)) else 1
 
             # 1. Enforce standalone UNIQUE column uniqueness first (including on composite PK columns that have individual UNIQUE constraints)
             for col in standalone_unique_cols:
@@ -245,7 +253,7 @@ def merge_with_shifted_companion(
         for pat in extract_self_offset_patterns(schema, parsed_query)
     }
 
-    shifted_comp = copy.deepcopy(comp_data)
+    shifted_comp = {t: [dict(r) for r in rows] for t, rows in comp_data.items()}
     col_deltas: Dict[Tuple[str, str], int | float] = {}
 
     for t_name, table_obj in schema.tables.items():
@@ -316,8 +324,8 @@ def merge_with_shifted_companion(
     combined: Dict[str, List[Dict[str, Any]]] = {t_name: [] for t_name in schema.tables}
     for t_name in combined:
         if t_name in base_data:
-            combined[t_name].extend(copy.deepcopy(base_data[t_name]))
+            combined[t_name].extend(dict(r) for r in base_data[t_name])
         if t_name in shifted_comp:
-            combined[t_name].extend(copy.deepcopy(shifted_comp[t_name]))
+            combined[t_name].extend(dict(r) for r in shifted_comp[t_name])
 
     return ensure_dataset_uniqueness(schema, combined)

@@ -34,6 +34,11 @@ class Column:
         dt = self.data_type.lower()
         return "date" in dt or "time" in dt
 
+    @property
+    def is_json(self) -> bool:
+        dt = self.data_type.lower()
+        return "json" in dt
+
 @dataclass
 class ForeignKey:
     column_name: str
@@ -88,3 +93,21 @@ class Dataset:
     tags: list[str]
     description: str
     insert_statements: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "strategy_name": self.strategy_name or "",
+            "tags": list(self.tags or []),
+            "description": self.description or "",
+            "insert_statements": list(self.insert_statements or []),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "Dataset":
+        return cls(
+            strategy_name=payload.get("strategy_name", "") or "",
+            data=dict(payload.get("data") or {}),
+            tags=list(payload.get("tags") or []),
+            description=payload.get("description", "") or "",
+            insert_statements=list(payload.get("insert_statements") or []),
+        )

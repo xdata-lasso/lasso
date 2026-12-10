@@ -73,6 +73,9 @@ class SymbolTable:
         """Store resolved mapping for canonical key."""
         self._cache[key] = value
 
+    def __contains__(self, key: Tuple[str, str]) -> bool:
+        return key in self._cache
+
 
 
 @dataclass
@@ -116,6 +119,8 @@ class ColumnSpec:
     # Fill strategy
     must_be_unique: bool = False
     is_group_key: bool = False
+    is_asymmetric_group_key: bool = False
+    reagg_group_size: int = 1
     is_subquery: bool = False
     is_avg_subquery_col: bool = False
     force_null: bool = False
@@ -124,6 +129,7 @@ class ColumnSpec:
     column: Optional[Column] = None
     data_type: str = ""
     is_temporal: bool = False
+    is_numeric_text: bool = False
     char_limit: Optional[int] = None
     check_exprs: list = field(default_factory=list)
     table_name: str = ""

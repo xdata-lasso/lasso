@@ -7,9 +7,10 @@ context-isolated seed control, and column-specific type dispatches.
 """
 
 import contextvars
+from datetime import date, timedelta
+import json
 import re
 import string
-from datetime import date, timedelta
 from typing import Any, Optional
 
 from faker import Faker
@@ -150,7 +151,19 @@ def deterministic_date_from_index(index: int) -> str:
     day = 1 + (step % 23)
     return date(year, month, day).isoformat()
 
+def _generate_json_document(column: Column) -> str:
+    """Produce a valid JSON document for json/jsonb columns.
+
+    The ``value`` key is included because benchmark queries commonly read
+    ``column->>'value'``; the counter keeps sibling rows distinct.
+    """
+    counter = DataFactory.get_instance().increment_pk()
+    return json.dumps({"value": counter, "id": f"item_{counter}"}, sort_keys=True)
+
+
 def generate_unique_value_for_column(column: Column, override_limit: int = None) -> Any:
+    if getattr(column, "is_json", False):
+        return _generate_json_document(column)
     if column.is_text:
         return generate_unique_string_for_column(column, override_limit=override_limit)
     if column.is_temporal:

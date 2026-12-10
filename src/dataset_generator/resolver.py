@@ -11,7 +11,7 @@ concerns (like CHECK constraints referencing multiple columns) are handled
 in Phase 3 (row_assembly).
 """
 
-from datetime import timedelta
+from datetime import date, timedelta
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -86,6 +86,9 @@ def _align_table_value_lists_with_where(
     for we in where_exprs[1:]:
         effective_where = exp.And(this=effective_where, expression=we)
 
+    if effective_where.find((exp.Subquery, exp.Exists)):
+        return
+
     referenced_col_names = {c.name.upper() for c in effective_where.find_all(exp.Column)}
     pred_cols = [
         col.name for col in table.columns
@@ -95,14 +98,34 @@ def _align_table_value_lists_with_where(
     if not pred_cols:
         return
 
-    for i in range(table_row_count):
-        row_i = {c: vals[i % len(vals)] for c, vals in table_value_lists.items() if vals}
-        try:
-            res = _eval_sqlglot_ast_python(effective_where, None, "", row_i)
-        except Exception:
-            res = None
-        if res is not False:
+    ref_table_cols = [
+        col.name for col in table.columns
+        if col.name.upper() in referenced_col_names and table_value_lists.get(col.name)
+    ]
+    checked_pred_tuples: Dict[Tuple[Any, ...], Optional[bool]] = {}
+    unswappable_pred_tuples: Set[Tuple[Any, ...]] = set()
+    for i in range(min(table_row_count, 200)):
+        pred_key = tuple(
+            (tuple(v) if isinstance(v, list) else v)
+            for c in ref_table_cols
+            for v in [table_value_lists[c][i % len(table_value_lists[c])]]
+        )
+        if pred_key in unswappable_pred_tuples:
             continue
+        if pred_key in checked_pred_tuples:
+            res = checked_pred_tuples[pred_key]
+            if res is not False:
+                continue
+            row_i = {c: vals[i % len(vals)] for c, vals in table_value_lists.items() if vals}
+        else:
+            row_i = {c: vals[i % len(vals)] for c, vals in table_value_lists.items() if vals}
+            try:
+                res = _eval_sqlglot_ast_python(effective_where, None, "", row_i)
+            except Exception:
+                res = None
+            checked_pred_tuples[pred_key] = res
+            if res is not False:
+                continue
 
         swapped = False
         for only_multi_req in (True, False):
@@ -115,11 +138,17 @@ def _align_table_value_lists_with_where(
                 if only_multi_req and not has_multi_seeds:
                     continue
                 vals = table_value_lists[col_c]
+                seen_cand_vals: Set[Any] = set()
                 for j in range(i + 1, len(vals)):
-                    if vals[j] == vals[i % len(vals)]:
+                    vj = vals[j]
+                    if vj == vals[i % len(vals)]:
                         continue
+                    hj = tuple(vj) if isinstance(vj, list) else vj
+                    if hj in seen_cand_vals:
+                        continue
+                    seen_cand_vals.add(hj)
                     test_row = dict(row_i)
-                    test_row[col_c] = vals[j]
+                    test_row[col_c] = vj
                     try:
                         if _eval_sqlglot_ast_python(effective_where, None, "", test_row) is True:
                             idx_i = i % len(vals)
@@ -132,6 +161,8 @@ def _align_table_value_lists_with_where(
                     break
             if swapped:
                 break
+        if not swapped:
+            unswappable_pred_tuples.add(pred_key)
 
 
 def _find_null_group_unique_cols(
@@ -255,11 +286,19 @@ def prepare_table_value_lists(
 
     # Find columns explicitly in GROUP BY for this alias / table
     explicit_group_cols = set()
+    reagg_inner: Set[str] = set()
+    all_gb_roots: Set[Tuple[str, str]] = set()
     if parsed_query and parsed_query.get("ast") and (parsed_query.get("group_by") or parsed_query.get("has_group_by")):
         reagg_inner = _get_reaggregated_inner_group_cols(parsed_query["ast"])
         singleton_gb = get_singleton_having_group_cols(parsed_query["ast"])
         excluded_gb = reagg_inner | singleton_gb
         for group_node in parsed_query["ast"].find_all(exp.Group):
+            for c in group_node.find_all(exp.Column):
+                if c.name:
+                    if c.table:
+                        all_gb_roots.add(equiv.find(col_key(c.table, c.name)))
+                    else:
+                        all_gb_roots.add(equiv.find(col_key(alias, c.name)))
             if _is_singleton_having_group(group_node, parsed_query["ast"]):
                 continue
             for c in group_node.find_all(exp.Column):
@@ -275,9 +314,10 @@ def prepare_table_value_lists(
         is_single_pk = col.is_primary_key and not has_composite_pk
         is_table_unique = is_single_pk or col.is_unique
         is_fk = any(fk.column_name.upper() == col.name.upper() for fk in table.foreign_keys)
+        is_col_reagg = root in all_gb_roots and (col.name.upper() in reagg_inner or root[1].upper() in reagg_inner)
 
         if not is_table_unique:
-            if spec and spec.is_group_key:
+            if spec and spec.is_group_key and not is_col_reagg:
                 if len(root_to_cols[root]) > 1:
                     if explicit_group_cols:
                         if col.name.upper() in explicit_group_cols and not any(other.upper() in explicit_group_cols for other in repeated_cols if other in root_to_cols[root]):
@@ -287,7 +327,12 @@ def prepare_table_value_lists(
                             repeated_cols.add(col.name)
                 else:
                     repeated_cols.add(col.name)
-            elif is_fk and len(root_to_cols[root]) == 1 and not has_composite_pk:
+            elif (
+                is_fk
+                and len(root_to_cols[root]) == 1
+                and not has_composite_pk
+                and not is_col_reagg
+            ):
                 ref_tables = {
                     fk.reference_table.upper()
                     for fk in table.foreign_keys
@@ -339,17 +384,61 @@ def prepare_table_value_lists(
                     c for c in reversed(pk_repeated)
                     if len({str(v) for v in value_lists.get(equiv.find(col_key(alias, c)), [])}) > 1
                     and c.upper() not in explicit_group_cols
+                    and not (specs.get(equiv.find(col_key(alias, c))) and specs[equiv.find(col_key(alias, c))].is_group_key)
+                ]
+                or [
+                    c for c in reversed(pk_repeated)
+                    if c.upper() not in explicit_group_cols
+                    and not (specs.get(equiv.find(col_key(alias, c))) and specs[equiv.find(col_key(alias, c))].is_group_key)
                 ]
                 or [c for c in reversed(pk_repeated) if c.upper() not in explicit_group_cols]
                 or [pk_repeated[-1]]
             )
             repeated_cols.remove(vary_candidates[0])
 
+    query_table_names: Set[str] = set()
+    count_distinct_roots: Set[Tuple[str, str]] = set()
+    if parsed_query and parsed_query.get("ast"):
+        query_table_names = {
+            t.name.upper() for t in parsed_query["ast"].find_all(exp.Table) if t.name
+        }
+        for cnt_node in parsed_query["ast"].find_all(exp.Count):
+            if isinstance(cnt_node.this, exp.Distinct):
+                for c in cnt_node.this.find_all(exp.Column):
+                    if c.name:
+                        if c.table:
+                            count_distinct_roots.add(equiv.find(col_key(c.table, c.name)))
+                        else:
+                            count_distinct_roots.add(equiv.find(col_key(alias, c.name)))
+
+    def _is_unreferenced_fk_col(col_name: str) -> bool:
+        if not query_table_names:
+            return False
+        ref_tables = [
+            fk.reference_table.upper()
+            for fk in table.foreign_keys
+            if fk.column_name.upper() == col_name.upper() and fk.reference_table
+        ]
+        return bool(ref_tables) and all(rt not in query_table_names for rt in ref_tables)
+
     for uc_cols in getattr(table, "unique_constraints", []):
         if len(uc_cols) > 1:
             uc_repeated = [c for c in uc_cols if c in repeated_cols]
             if len(uc_repeated) == len(uc_cols):
-                to_remove = next((c for c in reversed(uc_repeated) if c.upper() not in explicit_group_cols), uc_repeated[-1])
+                non_gb_cands = [c for c in reversed(uc_repeated) if c.upper() not in explicit_group_cols]
+                to_remove = next(
+                    (c for c in non_gb_cands if equiv.find(col_key(alias, c)) in count_distinct_roots),
+                    next(
+                        (c for c in non_gb_cands if _is_unreferenced_fk_col(c)),
+                        next(
+                            (
+                                c for c in non_gb_cands
+                                if not (specs.get(equiv.find(col_key(alias, c))) and specs[equiv.find(col_key(alias, c))].is_group_key)
+                            ),
+                            non_gb_cands[0] if non_gb_cands else uc_repeated[-1],
+                        ),
+                    ),
+                )
                 repeated_cols.remove(to_remove)
 
     all_cols_constant = (
@@ -379,10 +468,19 @@ def prepare_table_value_lists(
         if to_remove is not None:
             repeated_cols.remove(to_remove)
 
+    has_group_or_distinct = bool(
+        parsed_query
+        and (
+            parsed_query.get("group_by")
+            or parsed_query.get("has_group_by")
+            or parsed_query.get("has_distinct")
+        )
+    )
     needs_multiple_groups = bool(
         parsed_query
         and not parsed_query.get("has_having")
         and (parsed_query.get("has_offset") or (parsed_query.get("limit_val") or 0) > 1)
+        and (table_row_count < 200 or has_group_or_distinct)
     )
     null_group_cols = _find_null_group_unique_cols(
         table, alias, equiv, specs, table_row_count, parsed_query
@@ -393,19 +491,91 @@ def prepare_table_value_lists(
             table_value_lists[col.name] = [None] * table_row_count
             continue
         root = equiv.find(col_key(alias, col.name))
+        spec = specs.get(root)
         vals = value_lists.get(root, [])
         if not vals:
             table_value_lists[col.name] = []
             continue
 
         if col.name in repeated_cols and not needs_multiple_groups:
-            table_value_lists[col.name] = [vals[0]] * table_row_count
-        else:
-            sibling_repeated = any(other != col.name and other in repeated_cols for other in root_to_cols.get(root, []))
-            if sibling_repeated and len(vals) > 1:
-                table_value_lists[col.name] = [vals[(i + 1) % len(vals)] for i in range(table_row_count)]
+            if (
+                spec
+                and spec.is_asymmetric_group_key
+                and table_row_count >= 3
+            ):
+                sec_count = max(1, _extract_having_row_count(parsed_query)) if parsed_query else 1
+                if sec_count >= table_row_count:
+                    sec_count = 1
+                v_prim = vals[0]
+                v_sec = next((v for v in vals if v != v_prim), None)
+                if v_sec is None:
+                    v_sec = generate_distinct(spec, [v_prim])
+                table_value_lists[col.name] = [v_prim] * (table_row_count - sec_count) + [v_sec] * sec_count
             else:
-                table_value_lists[col.name] = list(vals)
+                table_value_lists[col.name] = [vals[0]] * table_row_count
+        else:
+            is_single_pk = col.is_primary_key and not has_composite_pk
+            is_table_unique = is_single_pk or col.is_unique
+            is_sole_varying_comp_pk = (
+                col.is_primary_key
+                and has_composite_pk
+                and all(pk.name == col.name or pk.name in repeated_cols for pk in pk_cols)
+            )
+            has_other_varying_col = any(
+                c.name not in repeated_cols
+                and c.name.upper() not in reagg_inner
+                and len({str(v) for v in value_lists.get(equiv.find(col_key(alias, c.name)), [])}) > 1
+                for c in table.columns
+            )
+            is_table_where_eq_col = False
+            if spec and len(spec.required) == 1 and parsed_query and parsed_query.get("ast"):
+                for we in _extract_effective_where_exprs(parsed_query["ast"], table.name):
+                    for eq_n in we.find_all((exp.EQ, exp.In)):
+                        if any(isinstance(l_n, exp.Literal) for l_n in eq_n.find_all(exp.Literal)):
+                            for c_n in eq_n.find_all(exp.Column):
+                                if (c_n.name or "").upper() == col.name.upper() and (
+                                    not c_n.table or c_n.table.upper() in (alias.upper(), table.name.upper())
+                                ):
+                                    is_table_where_eq_col = True
+                                    break
+            if (
+                root in all_gb_roots
+                and (col.name.upper() in reagg_inner or root[1].upper() in reagg_inner)
+                and spec is not None
+                and spec.reagg_group_size > 1
+                and not is_table_unique
+                and not is_sole_varying_comp_pk
+                and table_row_count > spec.reagg_group_size
+            ):
+                n_groups = max(1, table_row_count // spec.reagg_group_size)
+                group_vals = list(vals[:n_groups])
+                while len(group_vals) < n_groups:
+                    eff_spec = spec or ColumnSpec(column=col, data_type=col.data_type, table_name=table.name)
+                    group_vals.append(generate_distinct(eff_spec, group_vals))
+                table_value_lists[col.name] = [group_vals[i % n_groups] for i in range(table_row_count)]
+            elif (
+                root in all_gb_roots
+                and col.name.upper() in reagg_inner
+                and not is_table_where_eq_col
+                and not (spec and spec.must_be_unique)
+                and not is_table_unique
+                and not is_sole_varying_comp_pk
+                and has_other_varying_col
+                and table_row_count >= 2
+                and not needs_multiple_groups
+            ):
+                v_prim = vals[0]
+                v_sec = next((v for v in vals if v != v_prim), None)
+                if v_sec is None:
+                    eff_spec = spec or ColumnSpec(column=col, data_type=col.data_type, table_name=table.name)
+                    v_sec = generate_distinct(eff_spec, [v_prim])
+                table_value_lists[col.name] = [v_sec] + [v_prim] * (table_row_count - 1)
+            else:
+                sibling_repeated = any(other != col.name and other in repeated_cols for other in root_to_cols.get(root, []))
+                if sibling_repeated and len(vals) > 1:
+                    table_value_lists[col.name] = [vals[(i + 1) % len(vals)] for i in range(table_row_count)]
+                else:
+                    table_value_lists[col.name] = list(vals)
 
     if not (cache_key_salt and (cache_key_salt.startswith("violating_") or cache_key_salt.startswith("subq_viol_"))):
         _align_table_value_lists_with_where(
@@ -462,34 +632,115 @@ def resolve_values(spec: ColumnSpec, count: int, col_idx: int = 0) -> List[Any]:
     seeds = _resolve_seeds(spec)
 
     # Step 2: Apply single-column CHECK constraints to seeds
-    seeds = [_apply_single_column_checks(v, spec) for v in seeds]
+    if len(seeds) > 10 and spec.check_exprs:
+        checked_seed_cache: Dict[Any, Any] = {}
+        new_seeds: List[Any] = []
+        for v in seeds:
+            hv = tuple(v) if isinstance(v, list) else v
+            if not isinstance(hv, dict) and hv in checked_seed_cache:
+                new_seeds.append(checked_seed_cache[hv])
+            else:
+                cv = _apply_single_column_checks(v, spec)
+                if not isinstance(hv, dict):
+                    checked_seed_cache[hv] = cv
+                new_seeds.append(cv)
+        seeds = new_seeds
+    else:
+        seeds = [_apply_single_column_checks(v, spec) for v in seeds]
 
     # Step 3: Pad to `count`
     values = list(seeds)
+    values_set = {(tuple(v) if isinstance(v, list) else v) for v in values}
+    fast_unique_done = False
     while len(values) < count:
+        if (
+            len(values) >= 200
+            and spec.column is not None
+            and not spec.disallowed
+            and not spec.is_temporal
+            and not spec.column.is_temporal
+            and not (values and _is_iso_date_str(values[-1]))
+            and (
+                spec.must_be_unique
+                or (not spec.required and spec.lower is None and spec.upper is None and not spec.is_group_key)
+                or (spec.lower is not None and spec.upper is None and not spec.required)
+            )
+        ):
+            rem = count - len(values)
+            if spec.column.is_numeric:
+                last_v = values[-1]
+                is_fl = isinstance(last_v, float)
+                max_num = max(
+                    (v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)),
+                    default=1000,
+                )
+                base_start = float(max_num) + 1.0 if is_fl else int(max_num) + 1
+                step_v = 1.0 if is_fl else 1
+                values.extend(base_start + k * step_v for k in range(rem))
+                fast_unique_done = len(values_set) == 200
+                break
+            if (
+                spec.column.is_text
+                and not spec.is_numeric_text
+                and spec.lower is None
+                and spec.upper is None
+                and (spec.char_limit is None or spec.char_limit >= 12)
+            ):
+                start_idx = len(values)
+                prefix = f"v{col_idx}_"
+                values.extend(f"{prefix}{k}" for k in range(start_idx, count))
+                fast_unique_done = len(values_set) == 200
+                break
         if spec.must_be_unique:
-            values.append(generate_distinct(spec, values, col_idx=col_idx))
+            if not spec.required and (spec.lower is not None or spec.upper is not None):
+                nxt = _step_within_bounds(spec, values)
+                h_nxt = tuple(nxt) if isinstance(nxt, list) else nxt
+                if h_nxt not in values_set and nxt not in spec.disallowed:
+                    values.append(nxt)
+                    values_set.add(h_nxt)
+                    continue
+            nxt = generate_distinct(spec, values, col_idx=col_idx, existing_set=values_set)
+            values.append(nxt)
+            values_set.add(tuple(nxt) if isinstance(nxt, list) else nxt)
         elif spec.required:
-            values.append(spec.required[len(values) % len(spec.required)])
+            nxt = spec.required[len(values) % len(spec.required)]
+            values.append(nxt)
+            values_set.add(tuple(nxt) if isinstance(nxt, list) else nxt)
         elif spec.lower is not None or spec.upper is not None:
-            values.append(_step_within_bounds(spec, values))
+            nxt = _step_within_bounds(spec, values)
+            values.append(nxt)
+            values_set.add(tuple(nxt) if isinstance(nxt, list) else nxt)
         elif spec.is_group_key:
             values.append(values[0])
         else:
             # Unconstrained or non-group key: distinct to differentiate rows and vary aggregate/join expressions
-            values.append(generate_distinct(spec, values, col_idx=col_idx))
+            nxt = generate_distinct(spec, values, col_idx=col_idx, existing_set=values_set)
+            values.append(nxt)
+            values_set.add(tuple(nxt) if isinstance(nxt, list) else nxt)
 
     # Step 4: Enforce uniqueness for PK/UNIQUE columns
-    if spec.must_be_unique:
+    if spec.must_be_unique and not fast_unique_done:
         values = _ensure_unique(values, spec, count, col_idx=col_idx)
+    elif (
+        spec.is_asymmetric_group_key
+        and count >= 3
+        and len(values) >= count
+        and len(spec.required) <= 1
+        and len({str(v) for v in values[:count]}) == 1
+    ):
+        values[count - 1] = generate_distinct(spec, values, col_idx=col_idx, existing_set=values_set)
 
     if spec.is_avg_subquery_col and len(values) >= 3 and not spec.must_be_unique and not spec.is_group_key:
         if all(isinstance(v, (int, float)) for v in values):
             center = values[1]
             step = 2.0 if any(isinstance(v, float) for v in values) else 2
-            if spec.lower is not None and center - step < spec.lower:
-                step = (center - spec.lower) / 2 if isinstance(center, float) else max(1, (center - spec.lower) // 2)
-                center = spec.lower + 2 * step
+            min_bound = (
+                max(spec.lower, seeds[0])
+                if (spec.lower is not None and seeds and isinstance(seeds[0], (int, float)))
+                else spec.lower
+            )
+            if min_bound is not None and center - step < min_bound:
+                center = min_bound + step
             if spec.upper is not None and center + step > spec.upper:
                 step = (spec.upper - center) / 2 if isinstance(center, float) else max(1, (spec.upper - center) // 2)
                 center = spec.upper - 2 * step
@@ -566,6 +817,15 @@ def _resolve_seeds(spec: ColumnSpec) -> List[Any]:
                 candidate = _step_above(candidate, spec.data_type, spec.column, is_temporal=True)
                 attempts += 1
             return [candidate]
+        if spec.is_numeric_text and spec.column and spec.column.is_text:
+            candidate = str(DataFactory.get_instance().increment_pk())
+            if spec.char_limit is not None and len(candidate) > spec.char_limit:
+                candidate = str(int(candidate) % (10 ** max(1, spec.char_limit)))
+            while candidate in spec.disallowed:
+                candidate = str(DataFactory.get_instance().increment_pk())
+                if spec.char_limit is not None and len(candidate) > spec.char_limit:
+                    candidate = str(int(candidate) % (10 ** max(1, spec.char_limit)))
+            return [candidate]
         candidate = generate_unique_value_for_column(spec.column) if spec.column else "default"
         if spec.column and spec.table_name:
             candidate = solve_check_constraint_value(
@@ -581,6 +841,11 @@ def _resolve_seeds(spec: ColumnSpec) -> List[Any]:
     # No constraints: generate fresh value
     if spec.is_temporal and not (spec.column and spec.column.is_temporal):
         return [deterministic_date_from_index(DataFactory.get_instance().increment_date())]
+    if spec.is_numeric_text and spec.column and spec.column.is_text:
+        cand = str(DataFactory.get_instance().increment_pk())
+        if spec.char_limit is not None and len(cand) > spec.char_limit:
+            cand = str(int(cand) % (10 ** max(1, spec.char_limit)))
+        return [cand]
     return [generate_unique_value_for_column(spec.column, override_limit=spec.char_limit) if spec.column
             else 1]
 
@@ -646,6 +911,18 @@ def _pick_in_range(
     return lower
 
 
+def _fast_step_date_str(val: Any, days: int) -> str:
+    s = str(val).strip()
+    if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+        try:
+            d = date.fromisoformat(s[:10])
+            return (d + timedelta(days=days)).isoformat()
+        except ValueError:
+            pass
+    dt = dateutil_parse(s)
+    return (dt + timedelta(days=days)).strftime("%Y-%m-%d")
+
+
 def _step_above(
     lower: Any, data_type: str, column: Optional[Column], is_temporal: bool = False
 ) -> Any:
@@ -659,8 +936,7 @@ def _step_above(
         return lower + 1.0 if isinstance(lower, float) else lower + 1
     if _is_temporal_context(lower, data_type, column, is_temporal):
         try:
-            dt = dateutil_parse(str(lower))
-            return (dt + timedelta(days=1)).strftime("%Y-%m-%d")
+            return _fast_step_date_str(lower, 1)
         except Exception:
             return str(lower) + "1"
     s = str(lower)
@@ -682,7 +958,29 @@ def _step_above(
                 if int_part.isdigit() and int(int_part) > 0:
                     res = float(f"{int(int_part) * 10 + 1}.{dec_part}")
         return res
-    return generate_unique_value_for_column(column) if column else s + "_"
+    res = generate_unique_value_for_column(column) if column else s + "_"
+    if isinstance(res, str) and res <= s:
+        dt_str = (data_type or (column.data_type if column else "")).lower()
+        m = re.search(r'(?:(?:var)?char|character\s+varying|text)\s*\((\d+)\)', dt_str)
+        limit = int(m.group(1)) if m else None
+        if s and ((s[0].isupper() and s[0] < 'Z') or (s[0].islower() and s[0] < 'z') or (s[0].isdigit() and s[0] < '9')):
+            next_ch = chr(ord(s[0]) + 1)
+            suffix = res[1:] if len(res) > 1 else s[1:]
+            res = next_ch + suffix
+        elif limit is None or len(s) < limit:
+            res = s + "a"
+        else:
+            chars = list(s)
+            for i in range(len(chars) - 1, -1, -1):
+                if chars[i] < 'z':
+                    chars[i] = chr(ord(chars[i]) + 1)
+                    break
+            res = "".join(chars)
+        if limit is not None and len(res) > limit:
+            res = res[:limit]
+            if res <= s and len(s) < limit:
+                res = (s + "a")[:limit]
+    return res
 
 
 def _step_below(
@@ -698,8 +996,7 @@ def _step_below(
         return upper - 1.0 if isinstance(upper, float) else upper - 1
     if _is_temporal_context(upper, data_type, column, is_temporal):
         try:
-            dt = dateutil_parse(str(upper))
-            return (dt - timedelta(days=1)).strftime("%Y-%m-%d")
+            return _fast_step_date_str(upper, -1)
         except Exception:
             return str(upper)
     s = str(upper)
@@ -714,7 +1011,22 @@ def _step_below(
             else:
                 res = 0 if f_val.is_integer() else 0.0
         return res
-    return generate_unique_value_for_column(column) if column else (s[:-1] if len(s) > 1 else s + "x")
+    res = generate_unique_value_for_column(column) if column else (s[:-1] if len(s) > 1 else s + "x")
+    if isinstance(res, str) and res >= s:
+        dt_str = (data_type or (column.data_type if column else "")).lower()
+        m = re.search(r'(?:(?:var)?char|character\s+varying|text)\s*\((\d+)\)', dt_str)
+        limit = int(m.group(1)) if m else None
+        if s and ((s[0].isupper() and s[0] > 'A') or (s[0].islower() and s[0] > 'a') or (s[0].isdigit() and s[0] > '0')):
+            prev_ch = chr(ord(s[0]) - 1)
+            suffix = res[1:] if len(res) > 1 else s[1:]
+            res = prev_ch + suffix
+        elif len(s) > 1:
+            res = s[:-1]
+        elif s and ord(s[0]) > 33:
+            res = chr(ord(s[0]) - 1)
+        if limit is not None and len(res) > limit:
+            res = res[:limit]
+    return res
 
 
 def _step_within_bounds(spec: ColumnSpec, values: List[Any]) -> Any:
@@ -731,18 +1043,40 @@ def _step_within_bounds(spec: ColumnSpec, values: List[Any]) -> Any:
         if spec.lower is None and spec.upper is not None:
             return last_val - 1.0 if isinstance(last_val, float) else last_val - 1
         next_val = last_val + 1.0 if isinstance(last_val, float) else last_val + 1
+        if spec.lower is not None and isinstance(spec.lower, (int, float)) and next_val < spec.lower:
+            return values[0]
         if spec.upper is not None and isinstance(spec.upper, (int, float)) and next_val > spec.upper:
             return values[0]
         return next_val
     if _is_temporal_context(last_val, spec.data_type, spec.column, spec.is_temporal):
         try:
-            dt = dateutil_parse(str(last_val))
-            next_dt = (dt + timedelta(days=1)).strftime("%Y-%m-%d")
+            next_dt = _fast_step_date_str(last_val, 1)
             if spec.upper is not None and str(next_dt) > str(spec.upper):
                 return values[0]
             return next_dt
         except Exception:
             return values[0]
+    if isinstance(last_val, str) and last_val.lstrip("-").replace(".", "", 1).isdigit():
+        try:
+            f_val = float(last_val)
+            is_int_s = f_val.is_integer() and "." not in last_val
+            step = -1 if (spec.lower is None and spec.upper is not None) else 1
+            next_num = int(f_val) + step if is_int_s else f_val + float(step)
+            if spec.lower is not None:
+                try:
+                    if float(next_num) < float(spec.lower):
+                        return values[0]
+                except (ValueError, TypeError):
+                    pass
+            if spec.upper is not None:
+                try:
+                    if float(next_num) > float(spec.upper):
+                        return values[0]
+                except (ValueError, TypeError):
+                    pass
+            return str(next_num)
+        except (ValueError, TypeError):
+            pass
     return values[0]
 
 
@@ -756,19 +1090,53 @@ def _apply_single_column_checks(val: Any, spec: ColumnSpec) -> Any:
 
     Unlike cross-column CHECK repair (done in Phase 3 with row context),
     single-column checks can be applied immediately during value resolution.
-    Currently a no-op placeholder; complex single-column CHECKs are handled
-    by solve_check_constraint_value in Phase 3.
     """
-    if not spec.check_exprs or val is None:
+    if not spec.check_exprs or val is None or not spec.column:
         return val
-    return val
+    col_up = spec.column.name.upper()
+    single_ccs = []
+    has_bounded_check = False
+    for cc in spec.check_exprs:
+        expr = cc.get("expression")
+        if expr is not None:
+            ref_cols = {c.name.upper() for c in expr.find_all(exp.Column) if c.name}
+            if len(ref_cols) == 1 and col_up in ref_cols:
+                single_ccs.append(cc)
+                if expr.find((exp.In, exp.EQ, exp.LT, exp.LTE, exp.Between)):
+                    has_bounded_check = True
+    if not single_ccs:
+        return val
+    repaired = solve_check_constraint_value(
+        Schema(tables={}),
+        spec.table_name or "",
+        spec.column.name,
+        spec.column,
+        val,
+        disallowed_values=spec.disallowed,
+        extra_checks=single_ccs,
+    )
+    if (
+        repaired != val
+        and has_bounded_check
+        and not spec.required
+        and not spec.must_be_unique
+        and spec.lower is None
+        and spec.upper is None
+    ):
+        spec.required = [repaired]
+    return repaired
 
 
 # ════════════════════════════════════════════════════════════════
 # Distinct value generation and uniqueness enforcement
 # ════════════════════════════════════════════════════════════════
 
-def generate_distinct(spec: ColumnSpec, existing: List[Any], col_idx: int = 0) -> Any:
+def generate_distinct(
+    spec: ColumnSpec,
+    existing: List[Any],
+    col_idx: int = 0,
+    existing_set: Optional[Set[Any]] = None,
+) -> Any:
     """
     Generate a value distinct from all values in ``existing``.
 
@@ -782,6 +1150,8 @@ def generate_distinct(spec: ColumnSpec, existing: List[Any], col_idx: int = 0) -
     if not spec.column:
         base = max((v for v in existing if isinstance(v, (int, float))), default=0)
         return int(base) + 1 if isinstance(base, int) else base + 1.0
+
+    membership = existing_set if existing_set is not None else existing
 
     is_temp = bool(
         spec.is_temporal
@@ -797,11 +1167,59 @@ def generate_distinct(spec: ColumnSpec, existing: List[Any], col_idx: int = 0) -
         if existing:
             cand = existing[-1] if existing[-1] is not None else val
             attempts = 0
-            while (cand in existing or (spec.disallowed and cand in spec.disallowed)) and attempts < 50:
+            while (cand in membership or (spec.disallowed and cand in spec.disallowed)) and attempts < 50:
                 cand = _step_above(cand, spec.data_type, spec.column, is_temporal=True)
                 attempts += 1
             val = cand
         return val
+
+    sample_existing = existing[:5] if len(existing) > 5 else existing
+    if (
+        spec.is_numeric_text
+        and spec.column.is_text
+        and all(
+            v is None
+            or isinstance(v, (int, float))
+            or (isinstance(v, str) and v.lstrip("-").replace(".", "", 1).isdigit())
+            for v in sample_existing
+        )
+    ):
+        val_num = DataFactory.get_instance().increment_pk()
+        if not spec.must_be_unique:
+            val_num = int(val_num + len(existing) * (col_idx + 1) * 2)
+        cand = str(val_num)
+        if spec.char_limit is not None and len(cand) > spec.char_limit:
+            cand = str(val_num % (10 ** max(1, spec.char_limit)))
+        attempts = 0
+        while (cand in membership or (spec.disallowed and cand in spec.disallowed)) and attempts < 50:
+            val_num = DataFactory.get_instance().increment_pk()
+            cand = str(val_num)
+            if spec.char_limit is not None and len(cand) > spec.char_limit:
+                cand = str(val_num % (10 ** max(1, spec.char_limit)))
+            attempts += 1
+        return cand
+
+    if len(existing) >= 200:
+        if spec.column.is_numeric:
+            last_v = existing[-1]
+            if isinstance(last_v, (int, float)) and not isinstance(last_v, bool):
+                cand_num: Any = last_v + 1 if isinstance(last_v, int) else last_v + 1.0
+            else:
+                cand_num = 1000 + len(existing) * (col_idx + 1)
+            while cand_num in membership or (spec.disallowed and cand_num in spec.disallowed):
+                cand_num = cand_num + 1 if isinstance(cand_num, int) else cand_num + 1.0
+            return cand_num
+        if spec.column.is_text:
+            seq = len(existing)
+            cand_s = f"v{col_idx}_{seq}"
+            if spec.char_limit is not None and len(cand_s) > spec.char_limit:
+                cand_s = str(seq)[-max(1, spec.char_limit):]
+            while cand_s in membership or (spec.disallowed and cand_s in spec.disallowed):
+                seq += 1
+                cand_s = f"v{col_idx}_{seq}"
+                if spec.char_limit is not None and len(cand_s) > spec.char_limit:
+                    cand_s = str(seq)[-max(1, spec.char_limit):]
+            return cand_s
 
     val = generate_unique_value_for_column(spec.column, override_limit=spec.char_limit)
 
@@ -829,5 +1247,7 @@ def _ensure_unique(values: List[Any], spec: ColumnSpec, count: int, col_idx: int
             seen.add(hashable_v)
             deduped.append(v)
     while len(deduped) < count:
-        deduped.append(generate_distinct(spec, deduped, col_idx=col_idx))
+        nxt = generate_distinct(spec, deduped, col_idx=col_idx, existing_set=seen)
+        deduped.append(nxt)
+        seen.add(nxt if not isinstance(nxt, list) else tuple(nxt))
     return deduped[:count]

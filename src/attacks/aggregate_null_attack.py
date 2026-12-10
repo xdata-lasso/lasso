@@ -262,6 +262,17 @@ class AggregateNullAttackStrategy(AttackStrategy):
                     group_by_cols.append(resolved)
 
             second_group = generate_base_dataset(schema, parsed_query, null_injections=[(table_name, column_name)])
+            if singleton_gb_cols and column_name.upper() not in singleton_gb_cols:
+                t_obj_sg = schema.tables.get(table_name)
+                if t_obj_sg and len(second_group.get(table_name, [])) > 1:
+                    for sg_col in t_obj_sg.columns:
+                        if sg_col.name.upper() in singleton_gb_cols:
+                            seen_sg_vals = set()
+                            for r_sg in second_group[table_name]:
+                                val_sg = r_sg.get(sg_col.name)
+                                if val_sg in seen_sg_vals:
+                                    r_sg[sg_col.name] = generate_unique_value_for_column(sg_col)
+                                seen_sg_vals.add(r_sg.get(sg_col.name))
 
             # Dataset 1: Group with ONLY NULLs
             mock_data_1 = {t_name: [] for t_name in schema.tables}
