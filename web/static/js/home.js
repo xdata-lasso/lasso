@@ -4015,9 +4015,11 @@ GROUP BY c.customer_id, c.customer_name;`,
   }
 
   function HomeApp() {
-    const isDedicatedDemoPage =
-      typeof window !== "undefined" &&
-      (window.location.pathname === "/demo" || window.location.pathname === "/demo.html");
+    const pagePath =
+      typeof window !== "undefined"
+        ? window.location.pathname.replace(/\/+$/, "") || "/"
+        : "/";
+    const isDedicatedDemoPage = pagePath === "/demo" || pagePath === "/demo.html";
 
     const initialIsDemoRoute =
       isDedicatedDemoPage ||
